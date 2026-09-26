@@ -1,0 +1,605 @@
+//! Spike for issue #424: FeOs PC-SAFT behind a narrow WebAssembly boundary.
+//!
+//! The boundary accepts parameter records and SI inputs and returns JSON with
+//! SI values. It exposes no FeOs types. The three-phase step is Parterre-owned
+//! code: FeOs supplies stability analysis, two-phase flashes and fugacities.
+
+use feos::ideal_gas::Dippr;
+use feos::pcsaft::{PcSaft, PcSaftAssociationRecord, PcSaftBinaryRecord, PcSaftRecord};
+use feos_core::parameter::{BinaryRecord, Identifier, IdentifierOption, Parameters, PureRecord};
+use feos_core::{
+    Contributions, DensityInitialization, EquationOfState, PhaseEquilibrium, ReferenceSystem,
+    SolverOptions, State,
+};
+use nalgebra::{DVector, Matrix2, Vector2};
+use quantity::{Density, JOULE, KELVIN, METER, MOL, PASCAL};
+use serde::{Deserialize, Serialize};
+use wasm_bindgen::prelude::*;
+
+type Eos = EquationOfState<Vec<Dippr>, PcSaft>;
+type FeosState<'a> = State<&'a Eos>;
+
+const TRIVIAL_COMPOSITION: f64 = 1e-6;
+const CANDIDATE_COMPOSITION: f64 = 1e-3;
+const DENSE_GAS_RATIO: f64 = 0.5;
+
+#[derive(Deserialize)]
+struct MixtureInput {
+    pure: Vec<PureRecord<PcSaftRecord, PcSaftAssociationRecord>>,
+    #[serde(default)]
+    binary: Vec<BinaryRecord<Identifier, PcSaftBinaryRecord, PcSaftAssociationRecord>>,
+    /// One DIPPR ideal-gas heat-capacity record per pure component, in order.
+    ideal_gas: Vec<Dippr>,
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct PhaseOutput {
+    pub kind: &'static str,
+    pub fraction: f64,
+    pub mole_fractions: Vec<f64>,
+    pub molar_density: f64,
+    pub mass_density: f64,
+    pub molar_enthalpy: f64,
+    pub molar_entropy: f64,
+    pub molar_mass: f64,
+    pub phase_identification: f64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FlashOutput {
+    pub temperature: f64,
+    pub pressure: f64,
+    pub molar_enthalpy: f64,
+    pub molar_entropy: f64,
+    pub method: &'static str,
+    /// Liquid phases of the reported result that are still unstable.
+    pub unresolved_instability: bool,
+    pub phases: Vec<PhaseOutput>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StabilityOutput {
+    pub stable: bool,
+    pub feed_kind: &'static str,
+    pub candidates: Vec<PhaseOutput>,
+}
+
+pub struct Model {
+    eos: Eos,
+    molar_masses: Vec<f64>,
+}
+
+fn options() -> SolverOptions {
+    SolverOptions::default()
+}
+
+fn err<E: std::fmt::Display>(e: E) -> String {
+    e.to_string()
+}
+
+impl Model {
+    pub fn from_json(json: &str) -> Result<Self, String> {
+        let input: MixtureInput = serde_json::from_str(json).map_err(err)?;
+        if input.pure.is_empty() || input.pure.len() != input.ideal_gas.len() {
+            return Err("Each pure record needs one ideal-gas record.".into());
+        }
+        let molar_masses = input.pure.iter().map(|r| r.molarweight * 1e-3).collect();
+        let parameters: Parameters<PcSaftRecord, PcSaftBinaryRecord, PcSaftAssociationRecord> =
+            Parameters::from_records(input.pure, input.binary, IdentifierOption::Cas)
+                .map_err(err)?;
+        let eos = EquationOfState::new(input.ideal_gas, PcSaft::new(parameters));
+        Ok(Self { eos, molar_masses })
+    }
+
+    pub fn components(&self) -> usize {
+        self.molar_masses.len()
+    }
+
+    fn feed(&self, z: &[f64]) -> Result<DVector<f64>, String> {
+        if z.len() != self.components() || z.iter().any(|x| !x.is_finite() || *x < 0.0) {
+            return Err("Composition must have one nonnegative fraction per component.".into());
+        }
+        let total: f64 = z.iter().sum();
+        if total <= 0.0 {
+            return Err("Composition is empty.".into());
+        }
+        Ok(DVector::from_iterator(z.len(), z.iter().map(|x| x / total)))
+    }
+
+    fn phase(&self, state: &FeosState, fraction: f64) -> Result<PhaseOutput, String> {
+        let x = &state.molefracs;
+        let molar_mass: f64 = x.iter().zip(&self.molar_masses).map(|(x, m)| x * m).sum();
+        let molar_density = state.density.convert_to(MOL / METER.powi::<3>());
+        let identification = phase_identification(state)?;
+        Ok(PhaseOutput {
+            kind: if identification > 1.0 {
+                "liquid"
+            } else {
+                "vapour"
+            },
+            fraction,
+            mole_fractions: x.iter().copied().collect(),
+            molar_density,
+            mass_density: molar_density * molar_mass,
+            molar_enthalpy: state
+                .molar_enthalpy(Contributions::Total)
+                .convert_to(JOULE / MOL),
+            molar_entropy: state
+                .molar_entropy(Contributions::Total)
+                .convert_to(JOULE / MOL / KELVIN),
+            molar_mass,
+            phase_identification: identification,
+        })
+    }
+
+    fn output(
+        &self,
+        temperature: f64,
+        pressure: f64,
+        method: &'static str,
+        states: &[(f64, FeosState)],
+    ) -> Result<FlashOutput, String> {
+        let mut phases = states
+            .iter()
+            .map(|(beta, s)| self.phase(s, *beta))
+            .collect::<Result<Vec<_>, _>>()?;
+        // A dense supercritical gas can be liquid-like by the identification
+        // parameter. When no phase is gas-like, the lightest phase is the
+        // vapour if it is less than half as dense as the next phase.
+        phases.sort_by(|a, b| a.mass_density.total_cmp(&b.mass_density));
+        if phases.len() > 1
+            && phases.iter().all(|p| p.kind == "liquid")
+            && phases[0].mass_density < DENSE_GAS_RATIO * phases[1].mass_density
+        {
+            phases[0].kind = "vapour";
+        }
+        // Vapour first, then liquids by increasing mass density.
+        phases.sort_by(|a, b| {
+            (a.kind == "liquid")
+                .cmp(&(b.kind == "liquid"))
+                .then(a.mass_density.total_cmp(&b.mass_density))
+        });
+        let present: Vec<&FeosState> = states.iter().map(|(_, s)| s).collect();
+        let mut unresolved_instability = false;
+        for (_, s) in states {
+            unresolved_instability |= has_new_phase(s, &present)?;
+        }
+        Ok(FlashOutput {
+            temperature,
+            pressure,
+            molar_enthalpy: phases.iter().map(|p| p.fraction * p.molar_enthalpy).sum(),
+            molar_entropy: phases.iter().map(|p| p.fraction * p.molar_entropy).sum(),
+            method,
+            unresolved_instability,
+            phases,
+        })
+    }
+
+    fn state<'a>(
+        &'a self,
+        t: f64,
+        p: f64,
+        x: &DVector<f64>,
+        init: Option<DensityInitialization>,
+    ) -> Result<FeosState<'a>, String> {
+        State::new_npt(&&self.eos, t * KELVIN, p * PASCAL, x, init).map_err(err)
+    }
+
+    /// Stability analysis of a feed at T and P. Candidates are trial phases
+    /// with negative tangent-plane distance.
+    pub fn stability(&self, t: f64, p: f64, z: &[f64]) -> Result<StabilityOutput, String> {
+        let z = self.feed(z)?;
+        let feed = self.state(t, p, &z, None)?;
+        let candidates = feed.stability_analysis(options()).map_err(err)?;
+        Ok(StabilityOutput {
+            stable: candidates.is_empty(),
+            feed_kind: self.phase(&feed, 1.0)?.kind,
+            candidates: candidates
+                .iter()
+                .map(|s| self.phase(s, 0.0))
+                .collect::<Result<_, _>>()?,
+        })
+    }
+
+    /// Equilibrium phases at T and P, with up to three phases.
+    pub fn tp_flash(&self, t: f64, p: f64, z: &[f64]) -> Result<FlashOutput, String> {
+        let z = self.feed(z)?;
+        let (method, states) = self.tp_states(t, p, &z)?;
+        self.output(t, p, method, &states)
+    }
+
+    fn tp_states<'a>(
+        &'a self,
+        t: f64,
+        p: f64,
+        z: &DVector<f64>,
+    ) -> Result<(&'static str, Vec<(f64, FeosState<'a>)>), String> {
+        let feed = self.state(t, p, z, None)?;
+        if feed.is_stable(options()).map_err(err)? {
+            return Ok(("single-phase", vec![(1.0, feed)]));
+        }
+        let vle = feed.tp_flash(None, options(), None).map_err(err)?;
+        let beta = vle.vapor_phase_fraction();
+        let two = vec![
+            (beta, vle.vapor().clone()),
+            (1.0 - beta, vle.liquid().clone()),
+        ];
+        if distinct(&two[0].1, &two[1].1) {
+            if let Some(three) = self.three_phase(t, p, z, &two)? {
+                return Ok(("three-phase", three));
+            }
+            return Ok(("two-phase", two));
+        }
+        Err("Two-phase flash collapsed to a trivial solution.".into())
+    }
+
+    /// Parterre-owned three-phase step. When either phase of a two-phase result
+    /// is unstable, split that phase with a FeOs two-phase flash and converge
+    /// all three phases together by successive substitution on fugacities with
+    /// a two-unknown Rachford-Rice solve.
+    fn three_phase<'a>(
+        &'a self,
+        t: f64,
+        p: f64,
+        z: &DVector<f64>,
+        two: &[(f64, FeosState<'a>)],
+    ) -> Result<Option<Vec<(f64, FeosState<'a>)>>, String> {
+        let present: Vec<&FeosState> = two.iter().map(|(_, s)| s).collect();
+        for (k, (beta_k, phase)) in two.iter().enumerate() {
+            if !has_new_phase(phase, &present)? {
+                continue;
+            }
+            let split = self
+                .state(
+                    t,
+                    p,
+                    &phase.molefracs,
+                    Some(DensityInitialization::InitialDensity(phase.density)),
+                )?
+                .tp_flash(None, options(), None);
+            let Ok(split) = split else { continue };
+            if !distinct(split.vapor(), split.liquid()) {
+                continue;
+            }
+            let gamma = split.vapor_phase_fraction();
+            let (_, other) = &two[1 - k];
+            let initial = vec![
+                (two[1 - k].0, other.clone()),
+                (beta_k * gamma, split.vapor().clone()),
+                (beta_k * (1.0 - gamma), split.liquid().clone()),
+            ];
+            if let Some(result) = self.converge_three_phase(t, p, z, initial)? {
+                return Ok(Some(result));
+            }
+        }
+        Ok(None)
+    }
+
+    fn converge_three_phase<'a>(
+        &'a self,
+        t: f64,
+        p: f64,
+        z: &DVector<f64>,
+        mut phases: Vec<(f64, FeosState<'a>)>,
+    ) -> Result<Option<Vec<(f64, FeosState<'a>)>>, String> {
+        let n = z.len();
+        for _ in 0..500 {
+            // Reference phase: the most abundant one.
+            let r = (0..3)
+                .max_by(|&a, &b| phases[a].0.total_cmp(&phases[b].0))
+                .unwrap_or(0);
+            let others: Vec<usize> = (0..3).filter(|&k| k != r).collect();
+            let ln_phi: Vec<DVector<f64>> = phases.iter().map(|(_, s)| s.ln_phi()).collect();
+            let k: Vec<DVector<f64>> = others
+                .iter()
+                .map(|&o| (&ln_phi[r] - &ln_phi[o]).map(f64::exp))
+                .collect();
+            let betas = Vector2::new(phases[others[0]].0, phases[others[1]].0);
+            let Some(betas) = rachford_rice_2(z, &k, betas) else {
+                return Ok(None);
+            };
+            let denom = DVector::from_fn(n, |i, _| {
+                1.0 + betas[0] * (k[0][i] - 1.0) + betas[1] * (k[1][i] - 1.0)
+            });
+            let x_r = z.component_div(&denom);
+            let mut compositions = vec![DVector::zeros(n); 3];
+            compositions[r] = x_r.clone();
+            compositions[others[0]] = x_r.component_mul(&k[0]);
+            compositions[others[1]] = x_r.component_mul(&k[1]);
+            let mut next = Vec::with_capacity(3);
+            let mut change: f64 = 0.0;
+            for (idx, x) in compositions.into_iter().enumerate() {
+                let x = &x / x.sum();
+                change = change.max((&x - &phases[idx].1.molefracs).amax());
+                let beta = match idx {
+                    i if i == r => 1.0 - betas[0] - betas[1],
+                    i if i == others[0] => betas[0],
+                    _ => betas[1],
+                };
+                let init = DensityInitialization::InitialDensity(phases[idx].1.density);
+                next.push((beta, self.state(t, p, &x, Some(init))?));
+            }
+            phases = next;
+            if phases.iter().any(|(b, _)| *b <= 0.0 || *b >= 1.0) {
+                return Ok(None);
+            }
+            if change < 1e-11 {
+                let distinct_all = distinct(&phases[0].1, &phases[1].1)
+                    && distinct(&phases[0].1, &phases[2].1)
+                    && distinct(&phases[1].1, &phases[2].1);
+                return Ok(distinct_all.then_some(phases));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Pressure/enthalpy flash (molar enthalpy in J/mol). Tries a single-phase
+    /// solve, then the FeOs two-phase PH flash started inside the two-phase
+    /// region, then a bracketed temperature search over the three-phase TP flash.
+    pub fn ph_flash(&self, p: f64, h: f64, z: &[f64], t_guess: f64) -> Result<FlashOutput, String> {
+        let z = self.feed(z)?;
+        let single = State::new_nph(
+            &&self.eos,
+            p * PASCAL,
+            h * JOULE / MOL,
+            &z,
+            None,
+            Some(t_guess * KELVIN),
+        );
+        let mut t_hint = t_guess;
+        if let Ok(state) = single {
+            t_hint = state.temperature.convert_to(KELVIN);
+            if state.is_stable(options()).map_err(err)? {
+                return self.output(t_hint, p, "single-phase-ph", &[(1.0, state)]);
+            }
+            let vle = PhaseEquilibrium::ph_flash(
+                &&self.eos,
+                p * PASCAL,
+                h * JOULE / MOL,
+                &z,
+                state.temperature,
+                options(),
+            );
+            if let Ok(vle) = vle {
+                let beta = vle.vapor_phase_fraction();
+                let t = vle.vapor().temperature.convert_to(KELVIN);
+                let states = vec![
+                    (beta, vle.vapor().clone()),
+                    (1.0 - beta, vle.liquid().clone()),
+                ];
+                let out = self.output(t, p, "feos-ph-flash", &states)?;
+                if (0.0..=1.0).contains(&beta) && !out.unresolved_instability {
+                    return Ok(out);
+                }
+                t_hint = t;
+            }
+        }
+        self.ph_bracket(p, h, &z, t_hint)
+    }
+
+    fn ph_bracket(
+        &self,
+        p: f64,
+        h: f64,
+        z: &DVector<f64>,
+        t_hint: f64,
+    ) -> Result<FlashOutput, String> {
+        let residual = |t: f64| -> Result<f64, String> {
+            let (_, states) = self.tp_states(t, p, z)?;
+            let enthalpy: f64 = states
+                .iter()
+                .map(|(beta, s)| {
+                    beta * s
+                        .molar_enthalpy(Contributions::Total)
+                        .convert_to(JOULE / MOL)
+                })
+                .sum();
+            Ok(enthalpy - h)
+        };
+        let (mut lo, mut hi) = (t_hint.clamp(60.0, 1500.0), t_hint.clamp(60.0, 1500.0));
+        let (mut f_lo, mut f_hi) = (residual(lo)?, residual(hi)?);
+        let mut step = 5.0;
+        while f_lo > 0.0 {
+            lo = (lo - step).max(50.0);
+            f_lo = residual(lo)?;
+            step *= 2.0;
+            if lo <= 50.0 && f_lo > 0.0 {
+                return Err("Enthalpy lies below the searched temperature range.".into());
+            }
+        }
+        step = 5.0;
+        while f_hi < 0.0 {
+            hi = (hi + step).min(2000.0);
+            f_hi = residual(hi)?;
+            step *= 2.0;
+            if hi >= 2000.0 && f_hi < 0.0 {
+                return Err("Enthalpy lies above the searched temperature range.".into());
+            }
+        }
+        // Illinois false position: enthalpy is monotonic in T at fixed P.
+        let mut side = 0;
+        for _ in 0..200 {
+            let t = if (hi - lo) < 1e-9 {
+                0.5 * (lo + hi)
+            } else {
+                (lo * f_hi - hi * f_lo) / (f_hi - f_lo)
+            };
+            let f = residual(t)?;
+            if f.abs() >= 1e-6 && (hi - lo) < 1e-9 {
+                // The bracket closed on a jump in h(T), as at a pure
+                // component's saturation temperature or a heteroazeotrope.
+                // No TP state has this enthalpy; solving it needs the phase
+                // fractions as unknowns, so reject rather than return the
+                // state at the jump.
+                return Err(format!(
+                    "Enthalpy {h} J/mol lies in a jump of h(T) at {t} K; no single temperature state has it."
+                ));
+            }
+            if f.abs() < 1e-6 {
+                let (method, states) = self.tp_states(t, p, z)?;
+                let mut out = self.output(t, p, method, &states)?;
+                out.method = match method {
+                    "three-phase" => "tp-bracket-three-phase",
+                    "two-phase" => "tp-bracket-two-phase",
+                    _ => "tp-bracket-single-phase",
+                };
+                return Ok(out);
+            }
+            if f < 0.0 {
+                lo = t;
+                f_lo = f;
+                if side == -1 {
+                    f_hi *= 0.5;
+                }
+                side = -1;
+            } else {
+                hi = t;
+                f_hi = f;
+                if side == 1 {
+                    f_lo *= 0.5;
+                }
+                side = 1;
+            }
+        }
+        Err("PH temperature search did not converge.".into())
+    }
+}
+
+/// Whether stability analysis of `phase` finds a trial phase that differs
+/// from every phase already present. Candidates that reproduce an existing
+/// phase only reflect flash convergence tolerance.
+fn has_new_phase(phase: &FeosState, present: &[&FeosState]) -> Result<bool, String> {
+    let candidates = phase.stability_analysis(options()).map_err(err)?;
+    Ok(candidates.iter().any(|c| {
+        present
+            .iter()
+            .all(|p| (&c.molefracs - &p.molefracs).amax() > CANDIDATE_COMPOSITION)
+    }))
+}
+
+/// Phase identification parameter of Venkatarathnam and Oellrich (2011):
+/// values above one are liquid-like, below one gas-like. It separates dense
+/// gases from liquids where a density threshold does not.
+fn phase_identification(state: &FeosState) -> Result<f64, String> {
+    let v = state.molar_volume.into_reduced();
+    let dp_dv = state.dp_dv(Contributions::Total).into_reduced();
+    let d2p_dv2 = state.d2p_dv2(Contributions::Total).into_reduced();
+    let dp_dt = state.dp_dt(Contributions::Total).into_reduced();
+    let h = 1e-5 * v;
+    let dp_dt_at = |volume: f64| -> Result<f64, String> {
+        let s = State::new(
+            &state.eos,
+            state.temperature,
+            Density::from_reduced(1.0 / volume),
+            &state.molefracs,
+        )
+        .map_err(err)?;
+        Ok(s.dp_dt(Contributions::Total).into_reduced())
+    };
+    let d2p_dtdv = (dp_dt_at(v + h)? - dp_dt_at(v - h)?) / (2.0 * h);
+    Ok(v * (d2p_dtdv / dp_dt - d2p_dv2 / dp_dv))
+}
+
+fn distinct(a: &FeosState, b: &FeosState) -> bool {
+    (&a.molefracs - &b.molefracs).amax() > TRIVIAL_COMPOSITION
+        || (a.density.convert_to(MOL / METER.powi::<3>())
+            / b.density.convert_to(MOL / METER.powi::<3>())
+            - 1.0)
+            .abs()
+            > 1e-4
+}
+
+/// Solve the three-phase Rachford-Rice equations for the two non-reference
+/// phase fractions. Returns None when Newton leaves the feasible region.
+fn rachford_rice_2(
+    z: &DVector<f64>,
+    k: &[DVector<f64>],
+    mut beta: Vector2<f64>,
+) -> Option<Vector2<f64>> {
+    let n = z.len();
+    let d = |b: &Vector2<f64>, i: usize| 1.0 + b[0] * (k[0][i] - 1.0) + b[1] * (k[1][i] - 1.0);
+    for _ in 0..100 {
+        let mut g = Vector2::zeros();
+        let mut jac = Matrix2::zeros();
+        for i in 0..n {
+            let di = d(&beta, i);
+            let a = [k[0][i] - 1.0, k[1][i] - 1.0];
+            for r in 0..2 {
+                g[r] += z[i] * a[r] / di;
+                for c in 0..2 {
+                    jac[(r, c)] -= z[i] * a[r] * a[c] / (di * di);
+                }
+            }
+        }
+        if g.amax() < 1e-14 {
+            return Some(beta);
+        }
+        let step = jac.lu().solve(&g)?;
+        let mut lambda = 1.0;
+        let mut next = beta - step * lambda;
+        while (0..n).any(|i| d(&next, i) <= 0.0) {
+            lambda *= 0.5;
+            if lambda < 1e-10 {
+                return None;
+            }
+            next = beta - step * lambda;
+        }
+        beta = next;
+    }
+    Some(beta)
+}
+
+// ---- WebAssembly boundary -------------------------------------------------
+
+#[wasm_bindgen]
+pub struct Mixture {
+    model: Model,
+}
+
+fn js<T: Serialize>(value: Result<T, String>) -> Result<String, JsError> {
+    value
+        .and_then(|v| serde_json::to_string(&v).map_err(err))
+        .map_err(|e| JsError::new(&e))
+}
+
+#[wasm_bindgen]
+impl Mixture {
+    /// `{ pure, binary, ideal_gas }` in FeOs JSON record format.
+    #[wasm_bindgen(constructor)]
+    pub fn new(json: &str) -> Result<Mixture, JsError> {
+        Model::from_json(json)
+            .map(|model| Mixture { model })
+            .map_err(|e| JsError::new(&e))
+    }
+
+    pub fn components(&self) -> usize {
+        self.model.components()
+    }
+
+    /// Temperature in K, pressure in Pa, mole fractions.
+    #[wasm_bindgen(js_name = tpFlash)]
+    pub fn tp_flash(&self, temperature: f64, pressure: f64, z: &[f64]) -> Result<String, JsError> {
+        js(self.model.tp_flash(temperature, pressure, z))
+    }
+
+    /// Pressure in Pa, molar enthalpy in J/mol, temperature guess in K.
+    #[wasm_bindgen(js_name = phFlash)]
+    pub fn ph_flash(
+        &self,
+        pressure: f64,
+        molar_enthalpy: f64,
+        z: &[f64],
+        temperature_guess: f64,
+    ) -> Result<String, JsError> {
+        js(self
+            .model
+            .ph_flash(pressure, molar_enthalpy, z, temperature_guess))
+    }
+
+    pub fn stability(&self, temperature: f64, pressure: f64, z: &[f64]) -> Result<String, JsError> {
+        js(self.model.stability(temperature, pressure, z))
+    }
+}
