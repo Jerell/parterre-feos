@@ -5,6 +5,16 @@ const TEMPERATURE_K: std::ops::RangeInclusive<f64> = 285.0..=300.0;
 const PRESSURE_PA: std::ops::RangeInclusive<f64> = 10e6..=18e6;
 const DENSITY_KG_M3: std::ops::RangeInclusive<f64> = 650.0..=1050.0;
 
+fn within_solver_roundoff(
+    value: f64,
+    range: &std::ops::RangeInclusive<f64>,
+    tolerance: f64,
+) -> Option<f64> {
+    (*range.start() - tolerance..=*range.end() + tolerance)
+        .contains(&value)
+        .then(|| value.clamp(*range.start(), *range.end()))
+}
+
 struct PureCarbonDioxide(Model);
 
 #[repr(C)]
@@ -32,9 +42,21 @@ impl PureCarbonDioxide {
     fn properties(&self, state: &FeosState) -> Option<PipeState> {
         let mass = self.0.molar_masses[0];
         let result = PipeState {
-            pressure: state.pressure(Contributions::Total).convert_to(PASCAL),
-            temperature: state.temperature.convert_to(KELVIN),
-            density: state.density.convert_to(MOL / METER.powi::<3>()) * mass,
+            pressure: within_solver_roundoff(
+                state.pressure(Contributions::Total).convert_to(PASCAL),
+                &PRESSURE_PA,
+                0.1,
+            )?,
+            temperature: within_solver_roundoff(
+                state.temperature.convert_to(KELVIN),
+                &TEMPERATURE_K,
+                1e-6,
+            )?,
+            density: within_solver_roundoff(
+                state.density.convert_to(MOL / METER.powi::<3>()) * mass,
+                &DENSITY_KG_M3,
+                1e-6,
+            )?,
             internal_energy: state
                 .molar_internal_energy(Contributions::Total)
                 .convert_to(JOULE / MOL)
@@ -45,10 +67,7 @@ impl PureCarbonDioxide {
                 / mass,
             sound_speed: state.speed_of_sound().convert_to(METER / SECOND),
         };
-        (PRESSURE_PA.contains(&result.pressure)
-            && TEMPERATURE_K.contains(&result.temperature)
-            && DENSITY_KG_M3.contains(&result.density)
-            && result.internal_energy.is_finite()
+        (result.internal_energy.is_finite()
             && result.enthalpy.is_finite()
             && result.sound_speed.is_finite()
             && result.sound_speed > 0.0)
@@ -168,7 +187,15 @@ mod tests {
     #[test]
     fn recovers_the_dense_co2_state_in_conserved_coordinates() {
         let model = PureCarbonDioxide::open(PARAMETERS).unwrap();
-        for (pressure, temperature) in [(12e6, 288.15), (14e6, 295.0), (17e6, 299.0)] {
+        for (pressure, temperature) in [
+            (12e6, 288.15),
+            (14e6, 295.0),
+            (17e6, 299.0),
+            (10e6, 288.15),
+            (18e6, 295.0),
+            (12e6, 285.0),
+            (12e6, 300.0),
+        ] {
             let initial = model.pt(pressure, temperature).unwrap();
             let recovered = model.du(initial.density, initial.internal_energy).unwrap();
             assert!((recovered.pressure - pressure).abs() < 1.0);
@@ -189,6 +216,7 @@ mod tests {
         assert!(PureCarbonDioxide::open(&PARAMETERS.replace("124-38-9", "7727-37-9")).is_none());
         let model = PureCarbonDioxide::open(PARAMETERS).unwrap();
         assert!(model.pt(9e6, 290.0).is_none());
+        assert!(model.pt(10e6 - 0.01, 290.0).is_none());
         assert!(model.pt(12e6, 301.0).is_none());
         assert!(model.du(500.0, 0.0).is_none());
         assert!(model.du(880.0, f64::NAN).is_none());
