@@ -158,7 +158,7 @@ mod tests {
     use super::*;
 
     const PARAMETERS: &str = r#"{
-        "pure": [{"identifier":{"cas":"124-38-9"}, "molarweight":43.99,
+        "pure": [{"identifier":{"cas":"124-38-9"}, "molarweight":44.0095,
                    "m":2.53096,"sigma":2.57855,"epsilon_k":153.31864}],
         "ideal_gas": [{"DIPPR107":[29264.390275463145,33845.60160000982,
                                    1297.0495219776558,23386.216714044287,
