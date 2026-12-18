@@ -49,7 +49,9 @@ impl DenseCarbonDioxide {
         };
         let fitted_pair = input.binary.iter().any(|record| {
             let pair = [record.id1.cas.as_deref(), record.id2.cas.as_deref()];
-            pair.contains(&Some(CARBON_DIOXIDE)) && pair.contains(&Some(NITROGEN))
+            record.model_record.is_some()
+                && pair.contains(&Some(CARBON_DIOXIDE))
+                && pair.contains(&Some(NITROGEN))
         });
         if carries_nitrogen && !fitted_pair {
             return None;
@@ -302,6 +304,11 @@ mod tests {
     #[test]
     fn the_qualified_window_holds_one_stable_phase_up_to_ten_percent_nitrogen() {
         let model = DenseCarbonDioxide::open(MIXTURE).unwrap();
+        let split = model
+            .model
+            .state(290.0, 8e6, &model.moles(0.1).unwrap(), None)
+            .unwrap();
+        assert!(!split.is_stable(crate::options()).unwrap());
         for temperature in (0..=15).map(|step| 285.0 + step as f64) {
             for pressure in (0..=16).map(|step| 10e6 + 0.5e6 * step as f64) {
                 for nitrogen in (0..=10).map(|step| 0.01 * step as f64) {
@@ -327,6 +334,12 @@ mod tests {
             "",
         );
         assert!(DenseCarbonDioxide::open(&unfitted).is_none());
+        for without_kij in [r#""k_ij":null"#, r#""association_sites":[]"#] {
+            assert!(
+                DenseCarbonDioxide::open(&MIXTURE.replace(r#""k_ij":-0.0054"#, without_kij))
+                    .is_none()
+            );
+        }
         let model = DenseCarbonDioxide::open(PARAMETERS).unwrap();
         assert!(model.pt(14e6, 290.0, 0.02).is_none());
         assert!(model.pt(9e6, 290.0, 0.0).is_none());
