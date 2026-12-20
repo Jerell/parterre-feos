@@ -8,8 +8,8 @@ use feos::ideal_gas::Dippr;
 use feos::pcsaft::{PcSaft, PcSaftAssociationRecord, PcSaftBinaryRecord, PcSaftRecord};
 use feos_core::parameter::{BinaryRecord, Identifier, IdentifierOption, Parameters, PureRecord};
 use feos_core::{
-    Contributions, DensityInitialization, EquationOfState, PhaseEquilibrium, ReferenceSystem,
-    SolverOptions, State,
+    Contributions, DensityInitialization, EquationOfState, FeosError, PhaseEquilibrium,
+    ReferenceSystem, SolverOptions, State,
 };
 use nalgebra::{DVector, Matrix2, Vector2};
 use quantity::{Density, JOULE, KELVIN, METER, MOL, PASCAL};
@@ -221,7 +221,16 @@ impl Model {
         if feed.is_stable(options()).map_err(err)? {
             return Ok(("single-phase", vec![(1.0, feed)]));
         }
-        let vle = feed.tp_flash(None, options(), None).map_err(err)?;
+        let vle = match feed.tp_flash(None, options(), None) {
+            Ok(pair) => pair,
+            Err(FeosError::IterationFailed(step)) if step == "rachford_rice" && z.len() == 2 => {
+                if let Some(states) = retry_binary_split(&feed, z)? {
+                    return Ok(("two-phase", states));
+                }
+                return Err(err(FeosError::IterationFailed(step)));
+            }
+            Err(e) => return Err(err(e)),
+        };
         let beta = vle.vapor_phase_fraction();
         let two = vec![
             (beta, vle.vapor().clone()),
@@ -293,20 +302,10 @@ impl Model {
             ));
         }
         for seed in seeds {
-            if let Ok(pair) = feed.tp_flash(Some(&seed), options().tol(1e-11), None) {
-                let a = pair.vapor();
-                let b = pair.liquid();
-                let beta = pair.vapor_phase_fraction();
-                if beta > 0.0
-                    && beta < 1.0
-                    && distinct(a, b)
-                    && (beta * &a.molefracs + (1.0 - beta) * &b.molefracs - z).amax() <= 1e-10
-                    && fugacities_match(z, a, b)
-                    && !has_new_phase(a, &[a, b])?
-                    && !has_new_phase(b, &[a, b])?
-                {
-                    return Ok(Some(vec![(beta, a.clone()), (1.0 - beta, b.clone())]));
-                }
+            if let Ok(pair) = feed.tp_flash(Some(&seed), options().tol(1e-11), None)
+                && let Some(states) = verified_pair(z, &pair)?
+            {
+                return Ok(Some(states));
             }
         }
         if unstable {
@@ -548,6 +547,56 @@ fn phase_identification(state: &FeosState) -> Result<f64, String> {
     Ok(v * (d2p_dtdv / dp_dt - d2p_dv2 / dp_dv))
 }
 
+// FeOs 0.10.1 seeds both attempts with the last stability candidate.
+// A different pair can bracket a binary feed when those starts fail.
+fn retry_binary_split<'a>(
+    feed: &FeosState<'a>,
+    z: &DVector<f64>,
+) -> Result<Option<Vec<(f64, FeosState<'a>)>>, String> {
+    let candidates = feed.stability_analysis(options()).map_err(err)?;
+    for (i, a) in candidates.iter().enumerate() {
+        for b in &candidates[i + 1..] {
+            let (a, b) = if a.density < b.density {
+                (a, b)
+            } else {
+                (b, a)
+            };
+            let beta = (z[0] - b.molefracs[0]) / (a.molefracs[0] - b.molefracs[0]);
+            if !(beta > 0.0 && beta < 1.0) {
+                continue;
+            }
+            let seed =
+                PhaseEquilibrium::with_vapor_phase_fraction(a.clone(), b.clone(), beta, None);
+            if let Ok(pair) = feed.tp_flash_(seed, options().tol(1e-11), None)
+                && let Some(states) = verified_pair(z, &pair)?
+            {
+                return Ok(Some(states));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn verified_pair<'a>(
+    z: &DVector<f64>,
+    pair: &PhaseEquilibrium<&'a Eos, 2>,
+) -> Result<Option<Vec<(f64, FeosState<'a>)>>, String> {
+    let a = pair.vapor();
+    let b = pair.liquid();
+    let beta = pair.vapor_phase_fraction();
+    if beta > 0.0
+        && beta < 1.0
+        && distinct(a, b)
+        && (beta * &a.molefracs + (1.0 - beta) * &b.molefracs - z).amax() <= 1e-10
+        && fugacities_match(z, a, b)
+        && !has_new_phase(a, &[a, b])?
+        && !has_new_phase(b, &[a, b])?
+    {
+        return Ok(Some(vec![(beta, a.clone()), (1.0 - beta, b.clone())]));
+    }
+    Ok(None)
+}
+
 fn fugacities_match(z: &DVector<f64>, a: &FeosState, b: &FeosState) -> bool {
     let phi_a = a.ln_phi();
     let phi_b = b.ln_phi();
@@ -680,6 +729,30 @@ mod transient;
 #[cfg(test)]
 mod phase_split_tests {
     use super::*;
+
+    #[test]
+    fn binary_flash_recovers_two_balanced_liquids_when_the_vapour_seed_fails() {
+        let model = Model::from_json(r#"{
+            "pure":[{"identifier":{"cas":"A"},"molarweight":80,"m":3,"sigma":3.7,"epsilon_k":290},
+                    {"identifier":{"cas":"C"},"molarweight":60,"m":2.5,"sigma":3.5,"epsilon_k":320}],
+            "binary":[{"id1":{"cas":"A"},"id2":{"cas":"C"},"k_ij":0.1}],
+            "ideal_gas":[{"DIPPR107":[50000,0,100,0,100]},{"DIPPR107":[40000,0,100,0,100]}]
+        }"#).unwrap();
+        let z = [0.65, 0.35];
+        let flash = model.tp_flash(300., 6250., &z).unwrap();
+        let [a, b] = flash.phases.as_slice() else {
+            panic!("expected a pair")
+        };
+        assert_eq!((a.kind, b.kind), ("liquid", "liquid"));
+        assert!(!flash.unresolved_instability);
+        assert!(a.fraction > 0. && b.fraction > 0.);
+        assert!((a.mole_fractions[0] - b.mole_fractions[0]).abs() > 0.5);
+        for (i, amount) in z.iter().enumerate() {
+            let total = a.fraction * a.mole_fractions[i] + b.fraction * b.mole_fractions[i];
+            assert!((total - amount).abs() < 1e-10);
+        }
+        assert!(model.tp_flash(300., 5641., &z).is_err());
+    }
 
     #[test]
     fn a_stable_pair_can_replace_an_unstable_liquid_split() {
