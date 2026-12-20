@@ -248,10 +248,12 @@ impl Model {
         two: &[(f64, FeosState<'a>)],
     ) -> Result<Option<Vec<(f64, FeosState<'a>)>>, String> {
         let present: Vec<&FeosState> = two.iter().map(|(_, s)| s).collect();
+        let mut unstable = false;
         for (k, (beta_k, phase)) in two.iter().enumerate() {
             if !has_new_phase(phase, &present)? {
                 continue;
             }
+            unstable = true;
             let split = self
                 .state(
                     t,
@@ -274,6 +276,9 @@ impl Model {
             if let Some(result) = self.converge_three_phase(t, p, z, initial)? {
                 return Ok(Some(result));
             }
+        }
+        if unstable {
+            return Err("Three-phase flash did not resolve an unstable phase.".into());
         }
         Ok(None)
     }
@@ -330,7 +335,23 @@ impl Model {
                 let distinct_all = distinct(&phases[0].1, &phases[1].1)
                     && distinct(&phases[0].1, &phases[2].1)
                     && distinct(&phases[1].1, &phases[2].1);
-                return Ok(distinct_all.then_some(phases));
+                if !distinct_all {
+                    return Ok(None);
+                }
+                let reference = phases[r].1.ln_phi();
+                if others.iter().all(|&o| {
+                    let phi = phases[o].1.ln_phi();
+                    (0..n).all(|i| {
+                        if z[i] == 0.0 {
+                            return true;
+                        }
+                        let log_ratio =
+                            phases[o].1.molefracs[i].ln() - phases[r].1.molefracs[i].ln();
+                        (log_ratio + phi[i] - reference[i]).abs() < 1e-8
+                    })
+                }) {
+                    return Ok(Some(phases));
+                }
             }
         }
         Ok(None)
@@ -512,44 +533,60 @@ fn distinct(a: &FeosState, b: &FeosState) -> bool {
             > 1e-4
 }
 
-/// Solve the three-phase Rachford-Rice equations for the two non-reference
-/// phase fractions. Returns None when Newton leaves the feasible region.
+fn split_residual(
+    z: &DVector<f64>,
+    k: &[DVector<f64>],
+    beta: Vector2<f64>,
+) -> Option<(Vector2<f64>, Matrix2<f64>)> {
+    let mut residual = Vector2::zeros();
+    let mut jacobian = Matrix2::zeros();
+    for i in 0..z.len() {
+        let a = Vector2::new(k[0][i] - 1.0, k[1][i] - 1.0);
+        let denominator = 1.0 + beta.dot(&a);
+        if !denominator.is_finite() || denominator <= 0.0 {
+            return None;
+        }
+        let ratio = a / denominator;
+        residual += z[i] * ratio;
+        jacobian -= z[i] * ratio * ratio.transpose();
+    }
+    residual
+        .iter()
+        .chain(jacobian.iter())
+        .all(|x| x.is_finite())
+        .then_some((residual, jacobian))
+}
+
 fn rachford_rice_2(
     z: &DVector<f64>,
     k: &[DVector<f64>],
     mut beta: Vector2<f64>,
 ) -> Option<Vector2<f64>> {
-    let n = z.len();
-    let d = |b: &Vector2<f64>, i: usize| 1.0 + b[0] * (k[0][i] - 1.0) + b[1] * (k[1][i] - 1.0);
+    let (mut residual, mut jacobian) = split_residual(z, k, beta)?;
     for _ in 0..100 {
-        let mut g = Vector2::zeros();
-        let mut jac = Matrix2::zeros();
-        for i in 0..n {
-            let di = d(&beta, i);
-            let a = [k[0][i] - 1.0, k[1][i] - 1.0];
-            for r in 0..2 {
-                g[r] += z[i] * a[r] / di;
-                for c in 0..2 {
-                    jac[(r, c)] -= z[i] * a[r] * a[c] / (di * di);
-                }
+        let step = jacobian.lu().solve(&residual)?;
+        if residual.amax() < 1e-14 && step.amax() < 1e-11 {
+            // A Newton path can cross the simplex boundary even for an interior root.
+            return (beta[0] > 0.0 && beta[1] > 0.0 && beta.sum() < 1.0).then_some(beta);
+        }
+        let mut scale = 1.0;
+        loop {
+            let candidate = beta - step * scale;
+            if let Some((next, derivative)) = split_residual(z, k, candidate)
+                && next.norm_squared() < residual.norm_squared()
+            {
+                beta = candidate;
+                residual = next;
+                jacobian = derivative;
+                break;
             }
-        }
-        if g.amax() < 1e-14 {
-            return Some(beta);
-        }
-        let step = jac.lu().solve(&g)?;
-        let mut lambda = 1.0;
-        let mut next = beta - step * lambda;
-        while (0..n).any(|i| d(&next, i) <= 0.0) {
-            lambda *= 0.5;
-            if lambda < 1e-10 {
+            scale *= 0.5;
+            if scale < 1e-10 {
                 return None;
             }
-            next = beta - step * lambda;
         }
-        beta = next;
     }
-    Some(beta)
+    None
 }
 
 // ---- WebAssembly boundary -------------------------------------------------
@@ -606,3 +643,72 @@ impl Mixture {
 
 #[cfg(not(target_arch = "wasm32"))]
 mod transient;
+
+#[cfg(test)]
+mod phase_split_tests {
+    use super::*;
+
+    #[test]
+    fn resolves_three_material_balances_near_a_disappearing_phase() {
+        let reference = DVector::from_vec(vec![0.2, 0.6, 0.2]);
+        let first = DVector::from_vec(vec![0.6, 0.2, 0.2]);
+        let second = DVector::from_vec(vec![0.2, 0.2, 0.6]);
+        let k = [
+            first.component_div(&reference),
+            second.component_div(&reference),
+        ];
+        for fraction in [0.25, 1e-7] {
+            let feed = (0.6 - fraction) * &reference + 0.4 * &first + fraction * &second;
+            let beta = rachford_rice_2(&feed, &k, Vector2::new(0.02, 0.96)).unwrap();
+            assert!((beta[0] - 0.4).abs() < 1e-12);
+            assert!((beta[1] - fraction).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn resolves_an_interior_split_even_when_newton_crosses_a_boundary() {
+        let reference = DVector::from_vec(vec![
+            0.6838221789106372,
+            0.008553204946882702,
+            0.3076246161424801,
+        ]);
+        let first = DVector::from_vec(vec![
+            0.3283893535603402,
+            0.4444024111405942,
+            0.2272082352990656,
+        ]);
+        let second = DVector::from_vec(vec![
+            0.6321342097214094,
+            0.16591515585106337,
+            0.20195063442752711,
+        ]);
+        let k = [
+            first.component_div(&reference),
+            second.component_div(&reference),
+        ];
+        let a = 0.11228462921542395;
+        let b = 0.020435513020773097;
+        let feed = a * first + b * second + (1.0 - a - b) * reference;
+        let beta = rachford_rice_2(
+            &feed,
+            &k,
+            Vector2::new(0.38516323971188454, 0.0945981703158498),
+        )
+        .unwrap();
+        assert!((beta[0] - a).abs() < 1e-12 && (beta[1] - b).abs() < 1e-12);
+    }
+
+    #[test]
+    fn rejects_duplicate_phases_and_nonphysical_roots() {
+        let feed = DVector::from_vec(vec![0.2, 0.6, 0.2]);
+        let identical = DVector::from_element(3, 1.0);
+        let start = Vector2::new(0.25, 0.25);
+        assert!(rachford_rice_2(&feed, &[identical.clone(), identical], start).is_none());
+        let k = [
+            DVector::from_vec(vec![3.0, 1.0 / 3.0, 1.0]),
+            DVector::from_vec(vec![1.0, 1.0 / 3.0, 3.0]),
+        ];
+        let outside = DVector::from_vec(vec![0.7, 0.1, 0.2]);
+        assert!(rachford_rice_2(&outside, &k, start).is_none());
+    }
+}
