@@ -228,8 +228,13 @@ impl Model {
             (1.0 - beta, vle.liquid().clone()),
         ];
         if distinct(&two[0].1, &two[1].1) {
-            if let Some(three) = self.three_phase(t, p, z, &two)? {
-                return Ok(("three-phase", three));
+            if let Some(states) = self.resolve_unstable_pair(t, p, z, &feed, &two)? {
+                let method = if states.len() == 3 {
+                    "three-phase"
+                } else {
+                    "two-phase"
+                };
+                return Ok((method, states));
             }
             return Ok(("two-phase", two));
         }
@@ -240,15 +245,17 @@ impl Model {
     /// is unstable, split that phase with a FeOs two-phase flash and converge
     /// all three phases together by successive substitution on fugacities with
     /// a two-unknown Rachford-Rice solve.
-    fn three_phase<'a>(
+    fn resolve_unstable_pair<'a>(
         &'a self,
         t: f64,
         p: f64,
         z: &DVector<f64>,
+        feed: &FeosState<'a>,
         two: &[(f64, FeosState<'a>)],
     ) -> Result<Option<Vec<(f64, FeosState<'a>)>>, String> {
         let present: Vec<&FeosState> = two.iter().map(|(_, s)| s).collect();
         let mut unstable = false;
+        let mut seeds = Vec::new();
         for (k, (beta_k, phase)) in two.iter().enumerate() {
             if !has_new_phase(phase, &present)? {
                 continue;
@@ -275,6 +282,31 @@ impl Model {
             ];
             if let Some(result) = self.converge_three_phase(t, p, z, initial)? {
                 return Ok(Some(result));
+            }
+            // The trial vapour can replace a liquid instead of coexisting with both.
+            // Reflash the full feed because the split only balances its parent phase.
+            seeds.push(PhaseEquilibrium::with_vapor_phase_fraction(
+                split.vapor().clone(),
+                other.clone(),
+                beta_k * gamma,
+                None,
+            ));
+        }
+        for seed in seeds {
+            if let Ok(pair) = feed.tp_flash(Some(&seed), options().tol(1e-11), None) {
+                let a = pair.vapor();
+                let b = pair.liquid();
+                let beta = pair.vapor_phase_fraction();
+                if beta > 0.0
+                    && beta < 1.0
+                    && distinct(a, b)
+                    && (beta * &a.molefracs + (1.0 - beta) * &b.molefracs - z).amax() <= 1e-10
+                    && fugacities_match(z, a, b)
+                    && !has_new_phase(a, &[a, b])?
+                    && !has_new_phase(b, &[a, b])?
+                {
+                    return Ok(Some(vec![(beta, a.clone()), (1.0 - beta, b.clone())]));
+                }
             }
         }
         if unstable {
@@ -338,18 +370,10 @@ impl Model {
                 if !distinct_all {
                     return Ok(None);
                 }
-                let reference = phases[r].1.ln_phi();
-                if others.iter().all(|&o| {
-                    let phi = phases[o].1.ln_phi();
-                    (0..n).all(|i| {
-                        if z[i] == 0.0 {
-                            return true;
-                        }
-                        let log_ratio =
-                            phases[o].1.molefracs[i].ln() - phases[r].1.molefracs[i].ln();
-                        (log_ratio + phi[i] - reference[i]).abs() < 1e-8
-                    })
-                }) {
+                if others
+                    .iter()
+                    .all(|&o| fugacities_match(z, &phases[o].1, &phases[r].1))
+                {
                     return Ok(Some(phases));
                 }
             }
@@ -524,6 +548,15 @@ fn phase_identification(state: &FeosState) -> Result<f64, String> {
     Ok(v * (d2p_dtdv / dp_dt - d2p_dv2 / dp_dv))
 }
 
+fn fugacities_match(z: &DVector<f64>, a: &FeosState, b: &FeosState) -> bool {
+    let phi_a = a.ln_phi();
+    let phi_b = b.ln_phi();
+    (0..z.len()).all(|i| {
+        z[i] == 0.0
+            || (a.molefracs[i].ln() - b.molefracs[i].ln() + phi_a[i] - phi_b[i]).abs() < 1e-8
+    })
+}
+
 fn distinct(a: &FeosState, b: &FeosState) -> bool {
     (&a.molefracs - &b.molefracs).amax() > TRIVIAL_COMPOSITION
         || (a.density.convert_to(MOL / METER.powi::<3>())
@@ -647,6 +680,41 @@ mod transient;
 #[cfg(test)]
 mod phase_split_tests {
     use super::*;
+
+    #[test]
+    fn a_stable_pair_can_replace_an_unstable_liquid_split() {
+        let model = Model::from_json(r#"{
+            "pure":[{"identifier":{"cas":"A"},"molarweight":80,"m":3,"sigma":3.7,"epsilon_k":290},
+            {"identifier":{"cas":"B"},"molarweight":32,"m":1,"sigma":3.4,"epsilon_k":85},
+            {"identifier":{"cas":"C"},"molarweight":60,"m":2.5,"sigma":3.5,"epsilon_k":320}],
+            "binary":[{"id1":{"cas":"A"},"id2":{"cas":"C"},"k_ij":0.15}],
+            "ideal_gas":[{"DIPPR107":[50000,0,100,0,100]},{"DIPPR107":[30000,0,100,0,100]},{"DIPPR107":[40000,0,100,0,100]}]
+            }"#).unwrap();
+        let z = [0.75, 0.2, 0.05];
+        let flash = model.tp_flash(340., 100000., &z).unwrap();
+        assert_eq!(flash.method, "two-phase");
+        assert!(!flash.unresolved_instability);
+        let [vapour, liquid] = flash.phases.as_slice() else {
+            panic!("expected a pair")
+        };
+        assert_eq!((vapour.kind, liquid.kind), ("vapour", "liquid"));
+        assert!(vapour.mole_fractions[1] > 0.7);
+        assert!(liquid.mole_fractions[0] > 0.9);
+        let recovered = model
+            .ph_flash(100000., flash.molar_enthalpy, &z, 300.)
+            .unwrap();
+        assert!((recovered.temperature - 340.).abs() < 1e-6);
+        assert!(!recovered.unresolved_instability);
+        assert_eq!(recovered.phases.len(), 2);
+        let wetter = model.tp_flash(340., 100000., &[0.6, 0.2, 0.2]).unwrap();
+        assert_eq!(wetter.method, "three-phase");
+        assert!(!wetter.unresolved_instability);
+        for (i, fraction) in z.iter().enumerate() {
+            let recovered = vapour.fraction * vapour.mole_fractions[i]
+                + liquid.fraction * liquid.mole_fractions[i];
+            assert!((recovered - fraction).abs() < 1e-10);
+        }
+    }
 
     #[test]
     fn resolves_three_material_balances_near_a_disappearing_phase() {
