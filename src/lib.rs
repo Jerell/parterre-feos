@@ -224,7 +224,7 @@ impl Model {
         let vle = match feed.tp_flash(None, options(), None) {
             Ok(pair) => pair,
             Err(FeosError::IterationFailed(step)) if step == "rachford_rice" && z.len() == 2 => {
-                if let Some(states) = retry_binary_split(&feed, z)? {
+                if let Some(states) = retry_binary_split(&feed, z, &[])? {
                     return Ok(("two-phase", states));
                 }
                 return Err(err(FeosError::IterationFailed(step)));
@@ -309,6 +309,11 @@ impl Model {
             }
         }
         if unstable {
+            if z.len() == 2
+                && let Some(states) = retry_binary_split(feed, z, two)?
+            {
+                return Ok(Some(states));
+            }
             return Err("Three-phase flash did not resolve an unstable phase.".into());
         }
         Ok(None)
@@ -552,8 +557,10 @@ fn phase_identification(state: &FeosState) -> Result<f64, String> {
 fn retry_binary_split<'a>(
     feed: &FeosState<'a>,
     z: &DVector<f64>,
+    two: &[(f64, FeosState<'a>)],
 ) -> Result<Option<Vec<(f64, FeosState<'a>)>>, String> {
-    let candidates = feed.stability_analysis(options()).map_err(err)?;
+    let mut candidates = feed.stability_analysis(options()).map_err(err)?;
+    candidates.extend(two.iter().map(|(_, s)| s.clone()));
     for (i, a) in candidates.iter().enumerate() {
         for b in &candidates[i + 1..] {
             let (a, b) = if a.density < b.density {
@@ -738,20 +745,31 @@ mod phase_split_tests {
             "binary":[{"id1":{"cas":"A"},"id2":{"cas":"C"},"k_ij":0.1}],
             "ideal_gas":[{"DIPPR107":[50000,0,100,0,100]},{"DIPPR107":[40000,0,100,0,100]}]
         }"#).unwrap();
-        let z = [0.65, 0.35];
-        let flash = model.tp_flash(300., 6250., &z).unwrap();
-        let [a, b] = flash.phases.as_slice() else {
-            panic!("expected a pair")
+        let liquids = |pressure, x: f64| {
+            let z = [x, 1. - x];
+            let flash = model.tp_flash(300., pressure, &z).unwrap();
+            let [a, b] = flash.phases.as_slice() else {
+                panic!("expected a pair")
+            };
+            assert_eq!((a.kind, b.kind), ("liquid", "liquid"));
+            assert!(!flash.unresolved_instability);
+            assert!(a.fraction > 0. && b.fraction > 0.);
+            assert!((a.mole_fractions[0] - b.mole_fractions[0]).abs() > 0.5);
+            for (i, amount) in z.iter().enumerate() {
+                let total = a.fraction * a.mole_fractions[i] + b.fraction * b.mole_fractions[i];
+                assert!((total - amount).abs() < 1e-10);
+            }
+            [a.mole_fractions[0], b.mole_fractions[0]]
         };
-        assert_eq!((a.kind, b.kind), ("liquid", "liquid"));
-        assert!(!flash.unresolved_instability);
-        assert!(a.fraction > 0. && b.fraction > 0.);
-        assert!((a.mole_fractions[0] - b.mole_fractions[0]).abs() > 0.5);
-        for (i, amount) in z.iter().enumerate() {
-            let total = a.fraction * a.mole_fractions[i] + b.fraction * b.mole_fractions[i];
-            assert!((total - amount).abs() < 1e-10);
+        liquids(6250., 0.65);
+        let left = liquids(5641., 0.35);
+        let right = liquids(5641., 0.65);
+        for (x, y) in left.into_iter().zip(right) {
+            assert!((x - y).abs() < 1e-8);
         }
-        assert!(model.tp_flash(300., 5641., &z).is_err());
+        assert!(
+            matches!(model.tp_flash(300., 5000., &[0.5, 0.5]), Err(e) if e.contains("did not resolve an unstable phase"))
+        );
     }
 
     #[test]
