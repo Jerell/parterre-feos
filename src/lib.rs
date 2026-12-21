@@ -574,14 +574,66 @@ fn retry_binary_split<'a>(
             }
             let seed =
                 PhaseEquilibrium::with_vapor_phase_fraction(a.clone(), b.clone(), beta, None);
-            if let Ok(pair) = feed.tp_flash_(seed, options().tol(1e-11), None)
-                && let Some(states) = verified_pair(z, &pair)?
-            {
+            let pair = match feed.tp_flash_(seed, options().tol(1e-11), None) {
+                Ok(pair) => pair,
+                Err(FeosError::IterationFailed(step)) if step == "rachford_rice" => {
+                    let Some(pair) = binary_substitution(feed, a, b) else {
+                        continue;
+                    };
+                    pair
+                }
+                Err(_) => continue,
+            };
+            if let Some(states) = verified_pair(z, &pair)? {
                 return Ok(Some(states));
             }
         }
     }
     Ok(None)
+}
+
+// FeOs extrapolation can send K outside the two-phase region. For two
+// components, sum(x) = sum(K*x) = 1 fixes both endpoints without extrapolation.
+fn binary_substitution<'a>(
+    feed: &FeosState<'a>,
+    a: &FeosState<'a>,
+    b: &FeosState<'a>,
+) -> Option<PhaseEquilibrium<&'a Eos, 2>> {
+    let mut a = a.clone();
+    let mut b = b.clone();
+    let pressure = feed.pressure(Contributions::Total);
+    for _ in 0..200 {
+        let ln_k = b.ln_phi() - a.ln_phi();
+        let d0 = ln_k[0].exp_m1();
+        let d1 = ln_k[1].exp_m1();
+        if !(d0.is_finite() && d1.is_finite() && d0.min(d1) < 0. && d0.max(d1) > 0.) {
+            return None;
+        }
+        let x = DVector::from_vec(vec![-d1, d0]) / (d0 - d1);
+        let y = ln_k.map(f64::exp).component_mul(&x);
+        let update = |composition: DVector<f64>, phase: &FeosState<'a>| {
+            State::new_npt(
+                &feed.eos,
+                feed.temperature,
+                pressure,
+                composition,
+                Some(DensityInitialization::InitialDensity(phase.density)),
+            )
+            .ok()
+        };
+        a = update(y, &a)?;
+        b = update(x, &b)?;
+        if fugacities_match(&feed.molefracs, &a, &b) {
+            let beta = (feed.molefracs[0] - b.molefracs[0]) / (a.molefracs[0] - b.molefracs[0]);
+            if !(beta > 0. && beta < 1.) {
+                return None;
+            }
+            return Some(PhaseEquilibrium::with_vapor_phase_fraction(
+                a, b, beta, None,
+            ));
+        }
+    }
+    None
 }
 
 fn verified_pair<'a>(
@@ -737,6 +789,23 @@ mod transient;
 mod phase_split_tests {
     use super::*;
 
+    fn liquid_endpoints(model: &Model, pressure: f64, x: f64) -> [f64; 2] {
+        let z = [x, 1. - x];
+        let flash = model.tp_flash(300., pressure, &z).unwrap();
+        let [a, b] = flash.phases.as_slice() else {
+            panic!("expected a pair")
+        };
+        assert_eq!((a.kind, b.kind), ("liquid", "liquid"));
+        assert!(!flash.unresolved_instability);
+        assert!(a.fraction > 0. && b.fraction > 0.);
+        assert!((a.mole_fractions[0] - b.mole_fractions[0]).abs() > 0.5);
+        for (i, amount) in z.iter().enumerate() {
+            let total = a.fraction * a.mole_fractions[i] + b.fraction * b.mole_fractions[i];
+            assert!((total - amount).abs() < 1e-10);
+        }
+        [a.mole_fractions[0], b.mole_fractions[0]]
+    }
+
     #[test]
     fn binary_flash_recovers_two_balanced_liquids_when_the_vapour_seed_fails() {
         let model = Model::from_json(r#"{
@@ -745,31 +814,34 @@ mod phase_split_tests {
             "binary":[{"id1":{"cas":"A"},"id2":{"cas":"C"},"k_ij":0.1}],
             "ideal_gas":[{"DIPPR107":[50000,0,100,0,100]},{"DIPPR107":[40000,0,100,0,100]}]
         }"#).unwrap();
-        let liquids = |pressure, x: f64| {
-            let z = [x, 1. - x];
-            let flash = model.tp_flash(300., pressure, &z).unwrap();
-            let [a, b] = flash.phases.as_slice() else {
-                panic!("expected a pair")
-            };
-            assert_eq!((a.kind, b.kind), ("liquid", "liquid"));
-            assert!(!flash.unresolved_instability);
-            assert!(a.fraction > 0. && b.fraction > 0.);
-            assert!((a.mole_fractions[0] - b.mole_fractions[0]).abs() > 0.5);
-            for (i, amount) in z.iter().enumerate() {
-                let total = a.fraction * a.mole_fractions[i] + b.fraction * b.mole_fractions[i];
-                assert!((total - amount).abs() < 1e-10);
-            }
-            [a.mole_fractions[0], b.mole_fractions[0]]
-        };
-        liquids(6250., 0.65);
-        let left = liquids(5641., 0.35);
-        let right = liquids(5641., 0.65);
+        liquid_endpoints(&model, 6250., 0.65);
+        let left = liquid_endpoints(&model, 5641., 0.35);
+        let right = liquid_endpoints(&model, 5641., 0.65);
         for (x, y) in left.into_iter().zip(right) {
             assert!((x - y).abs() < 1e-8);
         }
         assert!(
             matches!(model.tp_flash(300., 5000., &[0.5, 0.5]), Err(e) if e.contains("did not resolve an unstable phase"))
         );
+    }
+
+    #[test]
+    fn binary_liquid_endpoints_survive_a_failed_extrapolation() {
+        let model = Model::from_json(
+            r#"{
+            "pure":[{"identifier":{"cas":"A"},"molarweight":80,"m":3,"sigma":3.7,"epsilon_k":290},
+                    {"identifier":{"cas":"B"},"molarweight":60,"m":1.5,"sigma":3.2,"epsilon_k":210,
+                     "association_sites":[{"na":1,"nb":1,"epsilon_k_ab":2500,"kappa_ab":0.04}]}],
+            "binary":[{"id1":{"cas":"A"},"id2":{"cas":"B"},"k_ij":0.05}],
+            "ideal_gas":[{"DIPPR107":[50000,0,100,0,100]},{"DIPPR107":[40000,0,100,0,100]}]
+        }"#,
+        )
+        .unwrap();
+        let reference = liquid_endpoints(&model, 100000., 0.075);
+        let recovered = liquid_endpoints(&model, 100000., 0.45);
+        for (a, b) in reference.into_iter().zip(recovered) {
+            assert!((a - b).abs() < 1e-7);
+        }
     }
 
     #[test]
