@@ -20,7 +20,6 @@ type Eos = EquationOfState<Vec<Dippr>, PcSaft>;
 type FeosState<'a> = State<&'a Eos>;
 
 const TRIVIAL_COMPOSITION: f64 = 1e-6;
-const CANDIDATE_COMPOSITION: f64 = 1e-3;
 const DENSE_GAS_RATIO: f64 = 0.5;
 
 #[derive(Deserialize)]
@@ -517,16 +516,11 @@ impl Model {
     }
 }
 
-/// Whether stability analysis of `phase` finds a trial phase that differs
-/// from every phase already present. Candidates that reproduce an existing
-/// phase only reflect flash convergence tolerance.
 fn has_new_phase(phase: &FeosState, present: &[&FeosState]) -> Result<bool, String> {
     let candidates = phase.stability_analysis(options()).map_err(err)?;
-    Ok(candidates.iter().any(|c| {
-        present
-            .iter()
-            .all(|p| (&c.molefracs - &p.molefracs).amax() > CANDIDATE_COMPOSITION)
-    }))
+    Ok(candidates
+        .iter()
+        .any(|candidate| present.iter().all(|phase| distinct(candidate, phase))))
 }
 
 /// Phase identification parameter of Venkatarathnam and Oellrich (2011):
@@ -788,6 +782,34 @@ mod transient;
 #[cfg(test)]
 mod phase_split_tests {
     use super::*;
+
+    #[test]
+    fn a_metastable_liquid_is_not_stable_against_its_own_vapour() {
+        let model = Model::from_json(r#"{
+            "pure":[{"identifier":{"cas":"A"},"molarweight":40,"m":1.5,"sigma":3.5,"epsilon_k":240}],
+            "ideal_gas":[{"DIPPR107":[40000,0,100,0,100]}]
+        }"#).unwrap();
+        let z = model.feed(&[1.]).unwrap();
+        let liquid = model
+            .state(280., 100000., &z, Some(DensityInitialization::Liquid))
+            .unwrap();
+        let vapour = model
+            .state(280., 100000., &z, Some(DensityInitialization::Vapor))
+            .unwrap();
+        assert!(liquid.density > 10. * vapour.density);
+        assert!(liquid.dp_dv(Contributions::Total).into_reduced() < 0.);
+        assert!(
+            liquid.molar_gibbs_energy(Contributions::Total)
+                > vapour.molar_gibbs_energy(Contributions::Total)
+        );
+        let report = model
+            .output(280., 100000., "trial", &[(1., liquid)])
+            .unwrap();
+        assert!(report.unresolved_instability);
+        let stable = model.tp_flash(280., 100000., &[1.]).unwrap();
+        assert!(!stable.unresolved_instability);
+        assert_eq!(stable.phases[0].kind, "vapour");
+    }
 
     fn liquid_endpoints(model: &Model, pressure: f64, x: f64) -> [f64; 2] {
         let z = [x, 1. - x];
