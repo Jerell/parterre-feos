@@ -217,13 +217,23 @@ impl Model {
         z: &DVector<f64>,
     ) -> Result<(&'static str, Vec<(f64, FeosState<'a>)>), String> {
         let feed = self.state(t, p, z, None)?;
-        if feed.is_stable(options()).map_err(err)? {
+        let candidates = feed.stability_analysis(options()).map_err(err)?;
+        if candidates.is_empty() {
             return Ok(("single-phase", vec![(1.0, feed)]));
         }
         let vle = match feed.tp_flash(None, options(), None) {
             Ok(pair) => pair,
             Err(FeosError::IterationFailed(step)) if step == "rachford_rice" && z.len() == 2 => {
                 if let Some(states) = retry_binary_split(&feed, z, &[])? {
+                    return Ok(("two-phase", states));
+                }
+                return Err(err(FeosError::IterationFailed(step)));
+            }
+            Err(FeosError::IterationFailed(step)) if step == "rachford_rice" && z.len() > 2 => {
+                if let [candidate] = candidates.as_slice()
+                    && let Some(pair) = multicomponent_substitution(&feed, candidate)
+                    && let Some(states) = verified_pair(z, &pair)?
+                {
                     return Ok(("two-phase", states));
                 }
                 return Err(err(FeosError::IterationFailed(step)));
@@ -630,6 +640,88 @@ fn binary_substitution<'a>(
     None
 }
 
+// FeOs can extrapolate K out of the two-phase interval. Use only
+// bracketed, unaccelerated steps when there is a single unstable direction.
+fn multicomponent_substitution<'a>(
+    feed: &FeosState<'a>,
+    candidate: &FeosState<'a>,
+) -> Option<PhaseEquilibrium<&'a Eos, 2>> {
+    let z = &feed.molefracs;
+    let (mut a, mut b) = if candidate.density < feed.density {
+        (candidate.clone(), feed.clone())
+    } else {
+        (feed.clone(), candidate.clone())
+    };
+    let pressure = feed.pressure(Contributions::Total);
+    let update = |composition: DVector<f64>, phase: &FeosState<'a>| {
+        State::new_npt(
+            &feed.eos,
+            feed.temperature,
+            pressure,
+            composition,
+            Some(DensityInitialization::InitialDensity(phase.density)),
+        )
+        .ok()
+    };
+    for _ in 0..500 {
+        let k = (b.ln_phi() - a.ln_phi()).map(f64::exp);
+        let beta = bracketed_fraction(z, &k)?;
+        let x = z.component_div(&k.map(|ratio| (1. - beta) + beta * ratio));
+        let y = k.component_mul(&x);
+        if !x.iter().chain(y.iter()).all(|v| v.is_finite()) {
+            return None;
+        }
+        a = update(y, &a)?;
+        b = update(x, &b)?;
+        if fugacities_match(z, &a, &b) {
+            let gibbs = |state: &FeosState| {
+                state
+                    .molar_gibbs_energy(Contributions::Total)
+                    .convert_to(JOULE / MOL)
+            };
+            let change = beta * gibbs(&a) + (1. - beta) * gibbs(&b) - gibbs(feed);
+            if change.is_finite() && change < 0. {
+                return Some(PhaseEquilibrium::with_vapor_phase_fraction(
+                    a, b, beta, None,
+                ));
+            }
+            return None;
+        }
+    }
+    None
+}
+
+fn bracketed_fraction(z: &DVector<f64>, k: &DVector<f64>) -> Option<f64> {
+    if !k.iter().all(|v| v.is_finite() && *v > 0.) {
+        return None;
+    }
+    let residual = |beta: f64| {
+        z.iter()
+            .zip(k)
+            .map(|(&amount, &ratio)| amount * (ratio - 1.) / ((1. - beta) + beta * ratio))
+            .sum::<f64>()
+    };
+    let (mut lo, mut hi) = (0., 1.);
+    let (left, right) = (residual(lo), residual(hi));
+    if !(left.is_finite() && left > 0. && right.is_finite() && right < 0.) {
+        return None;
+    }
+    for _ in 0..55 {
+        let mid = (lo + hi) * 0.5;
+        let value = residual(mid);
+        if !value.is_finite() {
+            return None;
+        }
+        if value > 0. {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let beta = (lo + hi) * 0.5;
+    (beta > 0. && beta < 1.).then_some(beta)
+}
+
 fn verified_pair<'a>(
     z: &DVector<f64>,
     pair: &PhaseEquilibrium<&'a Eos, 2>,
@@ -866,15 +958,19 @@ mod phase_split_tests {
         }
     }
 
-    #[test]
-    fn a_stable_pair_can_replace_an_unstable_liquid_split() {
-        let model = Model::from_json(r#"{
+    fn ternary_model() -> Model {
+        Model::from_json(r#"{
             "pure":[{"identifier":{"cas":"A"},"molarweight":80,"m":3,"sigma":3.7,"epsilon_k":290},
             {"identifier":{"cas":"B"},"molarweight":32,"m":1,"sigma":3.4,"epsilon_k":85},
             {"identifier":{"cas":"C"},"molarweight":60,"m":2.5,"sigma":3.5,"epsilon_k":320}],
             "binary":[{"id1":{"cas":"A"},"id2":{"cas":"C"},"k_ij":0.15}],
             "ideal_gas":[{"DIPPR107":[50000,0,100,0,100]},{"DIPPR107":[30000,0,100,0,100]},{"DIPPR107":[40000,0,100,0,100]}]
-            }"#).unwrap();
+            }"#).unwrap()
+    }
+
+    #[test]
+    fn a_stable_pair_can_replace_an_unstable_liquid_split() {
+        let model = ternary_model();
         let z = [0.75, 0.2, 0.05];
         let flash = model.tp_flash(340., 100000., &z).unwrap();
         assert_eq!(flash.method, "two-phase");
@@ -898,6 +994,57 @@ mod phase_split_tests {
             let recovered = vapour.fraction * vapour.mole_fractions[i]
                 + liquid.fraction * liquid.mole_fractions[i];
             assert!((recovered - fraction).abs() < 1e-10);
+        }
+    }
+
+    #[test]
+    fn a_ternary_feed_near_an_endpoint_recovers_the_stable_tie_line() {
+        let model = ternary_model();
+        let (t, p) = (440., 40_000_000.);
+        let original = model.feed(&[0.1, 0.8, 0.1]).unwrap();
+        let state = model.state(t, p, &original, None).unwrap();
+        let reference = state.tp_flash(None, options().tol(1e-11), None).unwrap();
+        let beta = 0.005;
+        let feed =
+            &reference.vapor().molefracs * beta + &reference.liquid().molefracs * (1. - beta);
+        let result = model.tp_flash(t, p, feed.as_slice()).unwrap();
+        assert!(!result.unresolved_instability);
+        let [a, b] = result.phases.as_slice() else {
+            panic!("expected two stable phases")
+        };
+        for (expected, fraction) in [(reference.vapor(), beta), (reference.liquid(), 1. - beta)] {
+            assert!([a, b].iter().any(|phase| {
+                (phase.fraction - fraction).abs() < 1e-7
+                    && expected
+                        .molefracs
+                        .iter()
+                        .zip(&phase.mole_fractions)
+                        .all(|(x, y)| (x - y).abs() < 1e-7)
+            }));
+        }
+        for (i, amount) in feed.iter().enumerate() {
+            let total = a.fraction * a.mole_fractions[i] + b.fraction * b.mole_fractions[i];
+            assert!((total - amount).abs() < 1e-10);
+        }
+    }
+
+    #[test]
+    fn competing_ternary_minima_still_refuse_an_unresolved_split() {
+        let model = ternary_model();
+        assert!(
+            matches!(model.tp_flash(260., 20_000., &[0.125, 0.5, 0.375]), Err(e) if e.contains("rachford_rice"))
+        );
+    }
+
+    #[test]
+    fn invalid_ratios_and_missing_brackets_cannot_produce_phase_fractions() {
+        let z = DVector::from_vec(vec![0.25, 0.5, 0.25]);
+        for ratio in [0., -1., f64::NAN, f64::INFINITY, f64::from_bits(1)] {
+            let k = DVector::from_vec(vec![2., ratio, 0.5]);
+            assert!(bracketed_fraction(&z, &k).is_none());
+        }
+        for ratio in [0.5, 1., 2.] {
+            assert!(bracketed_fraction(&z, &DVector::from_element(3, ratio)).is_none());
         }
     }
 
