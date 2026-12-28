@@ -167,7 +167,7 @@ impl Model {
         let present: Vec<&FeosState> = states.iter().map(|(_, s)| s).collect();
         let mut unresolved_instability = false;
         for (_, s) in states {
-            unresolved_instability |= has_new_phase(s, &present)?;
+            unresolved_instability |= !new_phases(s, &present)?.is_empty();
         }
         Ok(FlashOutput {
             temperature,
@@ -244,7 +244,7 @@ impl Model {
         let vle = match feed.tp_flash(None, options(), None) {
             Ok(pair) => pair,
             Err(FeosError::IterationFailed(step)) if step == "rachford_rice" && z.len() == 2 => {
-                if let Some(states) = retry_binary_split(&feed, z, &[])? {
+                if let Some(states) = retry_binary_split(&feed, z, &candidates)? {
                     return Ok(("two-phase", states));
                 }
                 return Err(err(FeosError::IterationFailed(step)));
@@ -293,13 +293,14 @@ impl Model {
         candidates: &[FeosState<'a>],
     ) -> Result<Option<Vec<(f64, FeosState<'a>)>>, String> {
         let present: Vec<&FeosState> = two.iter().map(|(_, s)| s).collect();
-        let mut unstable = false;
+        let mut alternatives = Vec::new();
         let mut seeds = Vec::new();
         for (k, (beta_k, phase)) in two.iter().enumerate() {
-            if !has_new_phase(phase, &present)? {
+            let witnesses = new_phases(phase, &present)?;
+            if witnesses.is_empty() {
                 continue;
             }
-            unstable = true;
+            alternatives.extend(witnesses);
             let split = self
                 .state(
                     t,
@@ -338,11 +339,18 @@ impl Model {
                 return Ok(Some(states));
             }
         }
-        if unstable {
-            if z.len() == 2
-                && let Some(states) = retry_binary_split(feed, z, two)?
-            {
-                return Ok(Some(states));
+        if !alternatives.is_empty() {
+            if z.len() == 2 {
+                let mut starts = candidates.to_vec();
+                starts.extend(two.iter().map(|(_, phase)| phase.clone()));
+                for witness in alternatives {
+                    if starts.iter().all(|s| distinct(s, &witness)) {
+                        starts.push(witness);
+                    }
+                }
+                if let Some(states) = retry_binary_split(feed, z, &starts)? {
+                    return Ok(Some(states));
+                }
             }
             if z.len() > 2
                 && candidates.len() == 1
@@ -632,11 +640,13 @@ fn retry_witness<'a>(
     Ok((tpd.is_finite() && tpd < -1e-8 && distinct(feed, &candidate)).then_some(candidate))
 }
 
-fn has_new_phase(phase: &FeosState, present: &[&FeosState]) -> Result<bool, String> {
-    let candidates = phase.stability_analysis(options()).map_err(err)?;
-    Ok(candidates
-        .iter()
-        .any(|candidate| present.iter().all(|phase| distinct(candidate, phase))))
+fn new_phases<'a>(
+    phase: &FeosState<'a>,
+    present: &[&FeosState],
+) -> Result<Vec<FeosState<'a>>, String> {
+    let mut candidates = phase.stability_analysis(options()).map_err(err)?;
+    candidates.retain(|candidate| present.iter().all(|p| distinct(candidate, p)));
+    Ok(candidates)
 }
 
 /// Phase identification parameter of Venkatarathnam and Oellrich (2011):
@@ -667,10 +677,8 @@ fn phase_identification(state: &FeosState) -> Result<f64, String> {
 fn retry_binary_split<'a>(
     feed: &FeosState<'a>,
     z: &DVector<f64>,
-    two: &[(f64, FeosState<'a>)],
+    candidates: &[FeosState<'a>],
 ) -> Result<Option<Vec<(f64, FeosState<'a>)>>, String> {
-    let mut candidates = feed.stability_analysis(options()).map_err(err)?;
-    candidates.extend(two.iter().map(|(_, s)| s.clone()));
     for (i, a) in candidates.iter().enumerate() {
         for b in &candidates[i + 1..] {
             let (a, b) = if a.density < b.density {
@@ -694,7 +702,13 @@ fn retry_binary_split<'a>(
                 }
                 Err(_) => continue,
             };
-            if let Some(states) = verified_pair(z, &pair)? {
+            if lower_gibbs(
+                feed,
+                pair.vapor(),
+                pair.liquid(),
+                pair.vapor_phase_fraction(),
+            ) && let Some(states) = verified_pair(z, &pair)?
+            {
                 return Ok(Some(states));
             }
         }
@@ -848,8 +862,8 @@ fn stable_pair(z: &DVector<f64>, a: &FeosState, b: &FeosState, beta: f64) -> Res
         && distinct(a, b)
         && (beta * &a.molefracs + (1.0 - beta) * &b.molefracs - z).amax() <= 1e-10
         && fugacities_match(z, a, b)
-        && !has_new_phase(a, &[a, b])?
-        && !has_new_phase(b, &[a, b])?)
+        && new_phases(a, &[a, b])?.is_empty()
+        && new_phases(b, &[a, b])?.is_empty())
 }
 
 fn fugacities_match(z: &DVector<f64>, a: &FeosState, b: &FeosState) -> bool {
@@ -1044,14 +1058,13 @@ mod phase_split_tests {
             "ideal_gas":[{"DIPPR107":[50000,0,100,0,100]},{"DIPPR107":[40000,0,100,0,100]}]
         }"#).unwrap();
         liquid_endpoints(&model, 6250., 0.65);
-        let left = liquid_endpoints(&model, 5641., 0.35);
-        let right = liquid_endpoints(&model, 5641., 0.65);
-        for (x, y) in left.into_iter().zip(right) {
-            assert!((x - y).abs() < 1e-8);
+        for (p, x) in [(5641., 0.35), (5000., 0.5)] {
+            let left = liquid_endpoints(&model, p, x);
+            let right = liquid_endpoints(&model, p, 0.65);
+            for (a, b) in left.into_iter().zip(right) {
+                assert!((a - b).abs() < 1e-8);
+            }
         }
-        assert!(
-            matches!(model.tp_flash(300., 5000., &[0.5, 0.5]), Err(e) if e.contains("did not resolve an unstable phase"))
-        );
     }
 
     #[test]

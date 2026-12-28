@@ -8,6 +8,8 @@ The crate exposes a `Mixture` built from FeOs parameter records (JSON), with:
 - a PH flash (single-phase solve, then FeOs `ph_flash`, then a temperature bracket over complete TP flashes; a target inside a jump in h(T) is rejected),
 - stability analysis.
 
+For a binary feed, a phase that destabilizes an initial split can provide a missing liquid starting point. The solver retries pairs that bracket the feed. A replacement pair must lower the feed Gibbs energy, conserve both components, match fugacities and pass stability checks on both endpoints.
+
 If a multicomponent feed has one unstable direction and the phase search leaves an unstable pair, a tighter solve from the feed can refine both endpoints. The refined pair must match the original phases, lower Gibbs energy and pass balance, fugacity and stability checks.
 
 The PT feed stability retry permits 512 iterations. An empty or ambiguous retry cannot certify a split. Endpoint checks retain the default limit.
