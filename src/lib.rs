@@ -300,6 +300,12 @@ impl Model {
                 };
                 return Ok((method, states));
             }
+            if z.len() == 2
+                && !fugacities_match(z, vle.vapor(), vle.liquid())
+                && let Some(states) = refine_binary_split(&feed, vle.vapor(), vle.liquid())
+            {
+                return Ok(("two-phase", states));
+            }
             return Ok(("two-phase", two));
         }
         Err("Two-phase flash collapsed to a trivial solution.".into())
@@ -751,6 +757,64 @@ fn nearby_binary_phase<'a>(
     Ok(None)
 }
 
+fn binary_fractions(log_ratio: f64) -> Option<DVector<f64>> {
+    let ratio = (-log_ratio.abs()).exp();
+    if !(ratio > 0.) {
+        return None;
+    }
+    let mut y = DVector::from_vec(vec![1., ratio]) / (1. + ratio);
+    if log_ratio < 0. {
+        y.swap_rows(0, 1);
+    }
+    Some(y)
+}
+
+fn refine_binary_split<'a>(
+    feed: &FeosState<'a>,
+    first: &FeosState<'a>,
+    second: &FeosState<'a>,
+) -> Option<Vec<(f64, FeosState<'a>)>> {
+    let mut a = first.clone();
+    let mut b = second.clone();
+    let z = &feed.molefracs;
+    let p = feed.pressure(Contributions::Total);
+    let advance = |s: &FeosState<'a>, delta: f64| {
+        let log_ratio = s.molefracs[0].ln() - s.molefracs[1].ln() + delta;
+        State::new_npt(
+            &feed.eos,
+            feed.temperature,
+            p,
+            binary_fractions(log_ratio)?,
+            Some(DensityInitialization::InitialDensity(s.density)),
+        )
+        .ok()
+    };
+    for iteration in 0..=8 {
+        let diff = a.molefracs.map(f64::ln) + a.ln_phi() - b.molefracs.map(f64::ln) - b.ln_phi();
+        if !diff.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        if diff.amax() <= 1e-11 {
+            let beta = (z[0] - b.molefracs[0]) / (a.molefracs[0] - b.molefracs[0]);
+            if stable_pair(z, &a, &b, beta).ok()? && lower_gibbs(feed, &a, &b, beta) {
+                return Some(vec![(beta, a), (1. - beta, b)]);
+            }
+            return None;
+        }
+        if iteration == 8 {
+            break;
+        }
+        // Gibbs-Duhem gives d ln(x φ) / d ln(x₁/x₂) = Γ (x₂, −x₁).
+        let derivative =
+            |s: &FeosState| Vector2::new(s.molefracs[1], -s.molefracs[0]) * binary_factor(s);
+        let jacobian = Matrix2::from_columns(&[derivative(&a), -derivative(&b)]);
+        let step = jacobian.lu().solve(&Vector2::new(-diff[0], -diff[1]))?;
+        a = advance(&a, step[0])?;
+        b = advance(&b, step[1])?;
+    }
+    None
+}
+
 fn stationary_binary_phase<'a>(
     reference: &FeosState<'a>,
     mu: &DVector<f64>,
@@ -759,14 +823,7 @@ fn stationary_binary_phase<'a>(
 ) -> Option<FeosState<'a>> {
     let p = reference.pressure(Contributions::Total);
     for _ in 0..24 {
-        let ratio = (-log_ratio.abs()).exp();
-        if !(ratio > 0.) {
-            return None;
-        }
-        let mut y = DVector::from_vec(vec![1., ratio]) / (1. + ratio);
-        if log_ratio < 0. {
-            y.swap_rows(0, 1);
-        }
+        let y = binary_fractions(log_ratio)?;
         let s = State::new_npt(&reference.eos, reference.temperature, p, &y, Some(init)).ok()?;
         let diff = y.map(f64::ln) + s.ln_phi() - mu;
         let slope = diff[0] - diff[1];
@@ -1222,15 +1279,18 @@ mod phase_split_tests {
         let z = [0.0005, 0.9995];
         let p = 6830200.;
         for (t, x, y) in [
-            (373.8413, 0.00046920692, 0.00053044989),
-            (373.842, 0.00046640353, 0.00052714823),
+            (373.8413, 0.00046920691963, 0.00053044988927),
+            (373.842, 0.00046640353344, 0.00052714822555),
         ] {
-            for sample in [0.00051, 0.000525] {
+            for sample in [0.000471, 0.000474, 0.00051, 0.000525] {
                 let feed = [sample, 1. - sample];
                 assert!(!model.stability(t, p, &feed).unwrap().stable);
                 let pair = model.tp_flash(t, p, &feed).unwrap();
                 assert_eq!(pair.phases.len(), 2);
                 assert!(!pair.unresolved_instability);
+                let vapour = pair.phases.iter().find(|s| s.kind == "vapour").unwrap();
+                let expected = (sample - x) / (y - x);
+                assert!((vapour.fraction - expected).abs() < 1e-6);
             }
             assert!(!model.stability(t, p, &z).unwrap().stable);
             let flash = model.tp_flash(t, p, &z).unwrap();
@@ -1253,6 +1313,12 @@ mod phase_split_tests {
                 .map(|s| s.mole_fractions[0] * s.fraction)
                 .sum::<f64>();
             assert!((recovered - z[0]).abs() < 1e-10);
+        }
+        for x in [0.0002193999, 0.0002194, 0.0002194001] {
+            let flash = model.tp_flash(373.905, p, &[x, 1. - x]).unwrap();
+            let vapour = flash.phases.iter().find(|s| s.kind == "vapour").unwrap();
+            let beta = (x - 0.0002113766455) / (0.0002329563741 - 0.0002113766455);
+            assert!((vapour.fraction - beta).abs() < 1e-6);
         }
         assert!(model.stability(373.85, p, &z).unwrap().stable);
         assert_eq!(model.tp_flash(373.85, p, &z).unwrap().phases.len(), 1);
