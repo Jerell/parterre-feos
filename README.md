@@ -14,7 +14,7 @@ Near binary coalescence, an empty stability search can miss a lower tangent plan
 
 A dimensionless tangent-plane distance below −10⁻¹⁰ after allowing for pressure error exposes an instability. A binary feed must resolve it with a verified split or return an error. A nonpositive curvature with no recovered candidate also prevents a stability claim. This bounded search cannot certify global stability.
 
-At binary three-phase coexistence the feed, pressure and temperature can admit different phase fractions. The PT flash refuses three phases or two distinct verified splits. For each pair, it refines the two stationary points on their common tangent and searches for a third from vapour, liquid and endpoint starting guesses. A distinct stable minimum on or below that tangent within 10⁻⁹ in units of RT prevents a unique phase amount claim. This search is also bounded.
+At binary three-phase coexistence the feed, pressure and temperature can admit different phase fractions. The PT flash refuses three phases or two distinct verified splits. For each pair, it refines the two stationary points on their common tangent and searches for a third from vapour, liquid and endpoint starting guesses. A distinct stable minimum on or below that tangent within 10⁻⁹ in units of RT prevents a unique phase amount claim. For a single phase the solver looks for minima on both sides that can balance the feed. The searches are bounded.
 
 If a multicomponent feed has one unstable direction and the phase search leaves an unstable pair, a tighter solve from the feed can refine both endpoints. The refined pair must match the original phases, lower Gibbs energy and pass balance, fugacity and stability checks.
 

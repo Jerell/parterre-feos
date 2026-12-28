@@ -223,7 +223,8 @@ impl Model {
         let (method, states) = self.tp_states(t, p, &z)?;
         if z.len() == 2 {
             match &states[..] {
-                [(_, a), (_, b)] => check_binary_amounts(a, b)?,
+                [(_, a)] => check_binary_amounts(a, None)?,
+                [(_, a), (_, b)] => check_binary_amounts(a, Some(b))?,
                 [_, _, _, ..] => return Err(AMBIGUOUS_AMOUNTS.into()),
                 _ => (),
             }
@@ -753,15 +754,19 @@ fn nearby_binary_phase<'a>(
 fn stationary_binary_phase<'a>(
     reference: &FeosState<'a>,
     mu: &DVector<f64>,
-    mut x: f64,
+    mut log_ratio: f64,
     mut init: DensityInitialization,
 ) -> Option<FeosState<'a>> {
     let p = reference.pressure(Contributions::Total);
     for _ in 0..24 {
-        if !(x > 0. && x < 1.) {
+        let ratio = (-log_ratio.abs()).exp();
+        if !(ratio > 0.) {
             return None;
         }
-        let y = DVector::from_vec(vec![x, 1. - x]);
+        let mut y = DVector::from_vec(vec![1., ratio]) / (1. + ratio);
+        if log_ratio < 0. {
+            y.swap_rows(0, 1);
+        }
         let s = State::new_npt(&reference.eos, reference.temperature, p, &y, Some(init)).ok()?;
         let diff = y.map(f64::ln) + s.ln_phi() - mu;
         let slope = diff[0] - diff[1];
@@ -774,7 +779,7 @@ fn stationary_binary_phase<'a>(
                 .then_some(s);
         }
         init = DensityInitialization::InitialDensity(s.density);
-        x = 1. / (1. + (((1. - x) / x).ln() + slope / factor).exp());
+        log_ratio -= slope / factor;
     }
     None
 }
@@ -782,42 +787,51 @@ fn stationary_binary_phase<'a>(
 const AMBIGUOUS_AMOUNTS: &str =
     "Binary phase amounts could not be determined uniquely at this temperature and pressure.";
 
-fn check_binary_amounts(a: &FeosState, b: &FeosState) -> Result<(), String> {
-    if a.molefracs.min() <= 0. || b.molefracs.min() <= 0. {
+fn check_binary_amounts(a: &FeosState, b: Option<&FeosState>) -> Result<(), String> {
+    if a.molefracs.min() <= 0. || b.is_some_and(|s| s.molefracs.min() <= 0.) {
         return Ok(());
     }
-    let mu = binary_plane(a, &[a, b]);
-    let ideal = 1. / (1. + (mu[1] - mu[0]).exp());
+    let mu = match b {
+        Some(phase) => binary_plane(a, &[a, phase]),
+        None => binary_plane(a, &[]),
+    };
     let refine = |s: &FeosState| {
         stationary_binary_phase(
             a,
             &mu,
-            s.molefracs[0],
+            s.molefracs[0].ln() - s.molefracs[1].ln(),
             DensityInitialization::InitialDensity(s.density),
         )
+        .ok_or("Could not refine the binary equilibrium endpoints.")
     };
-    let (Some(left), Some(right)) = (refine(a), refine(b)) else {
-        return Err("Could not refine the binary equilibrium endpoints.".into());
-    };
-    let x = left.molefracs[0];
-    let y = right.molefracs[0];
-    let close = |z: f64| z.min(1. - z) / 2.;
+    let left = refine(a)?;
+    let right = b.map(refine).transpose()?;
+    let logit = |x: f64| (x / (1. - x)).ln();
     use DensityInitialization::{Liquid, Vapor};
-    for (start, init) in [
-        (0.0001, Liquid),
-        (0.9999, Liquid),
-        (ideal, Vapor),
-        (0.5, Liquid),
-        (x - close(x), Liquid),
-        (x + close(x), Liquid),
-        (y - close(y), Liquid),
-        (y + close(y), Liquid),
-    ] {
+    let mut starts = vec![
+        (logit(0.0001), Liquid),
+        (-logit(0.0001), Liquid),
+        (mu[0] - mu[1], Vapor),
+        (0., Liquid),
+    ];
+    for phase in std::iter::once(&left).chain(&right) {
+        let x = phase.molefracs[0];
+        let step = phase.molefracs.min() / 2.;
+        starts.push((logit(x - step), Liquid));
+        starts.push((logit(x + step), Liquid));
+    }
+    let mut below = false;
+    let mut above = false;
+    for (start, init) in starts {
         if let Some(other) = stationary_binary_phase(a, &mu, start, init)
             && distinct(&other, &left)
-            && distinct(&other, &right)
+            && right.as_ref().is_none_or(|r| distinct(&other, r))
         {
-            return Err(AMBIGUOUS_AMOUNTS.into());
+            below |= other.molefracs[0] <= left.molefracs[0];
+            above |= other.molefracs[0] >= left.molefracs[0];
+            if right.is_some() || (below && above) {
+                return Err(AMBIGUOUS_AMOUNTS.into());
+            }
         }
     }
     Ok(())
@@ -1245,6 +1259,27 @@ mod phase_split_tests {
     }
 
     #[test]
+    fn a_trace_fraction_survives_endpoint_refinement_in_both_orders() {
+        let mut input = serde_json::json!({
+            "pure":[{"identifier":{"cas":"A"},"molarweight":32,"m":1,"sigma":3.4,"epsilon_k":85},
+                    {"identifier":{"cas":"B"},"molarweight":80,"m":3,"sigma":3.7,"epsilon_k":290}],
+            "binary":[{"id1":{"cas":"A"},"id2":{"cas":"B"},"k_ij":0}],
+            "ideal_gas":[{"DIPPR107":[30000,0,100,0,100]},{"DIPPR107":[50000,0,100,0,100]}]
+        });
+        for heavy in [1, 0] {
+            let model = Model::from_json(&input.to_string()).unwrap();
+            let flash = model.tp_flash(180., 100000., &[0.5, 0.5]).unwrap();
+            assert_eq!(flash.phases.len(), 2);
+            assert!(!flash.unresolved_instability);
+            assert!((flash.phases[0].mole_fractions[heavy] - 8.964348e-8).abs() < 1e-12);
+            assert!((flash.molar_enthalpy + 29242.601).abs() < 1e-4);
+            for key in ["pure", "ideal_gas"] {
+                input[key].as_array_mut().unwrap().reverse();
+            }
+        }
+    }
+
+    #[test]
     fn a_metastable_liquid_is_not_stable_against_its_own_vapour() {
         let model = Model::from_json(r#"{
             "pure":[{"identifier":{"cas":"A"},"molarweight":40,"m":1.5,"sigma":3.5,"epsilon_k":240}],
@@ -1302,7 +1337,7 @@ mod phase_split_tests {
             "binary":[{"id1":{"cas":"A"},"id2":{"cas":"C"},"k_ij":0.1}],
             "ideal_gas":[{"DIPPR107":[50000,0,100,0,100]},{"DIPPR107":[40000,0,100,0,100]}]
         }"#).unwrap();
-        for x in [0.2, 0.5, 0.8] {
+        for x in [0.2, 0.3447856891355696, 0.5, 0.8] {
             assert!(
                 matches!(model.tp_flash(300., 4753.236208, &[x,1.-x]),Err(e) if e.contains("Binary phase amounts"))
             );
