@@ -22,6 +22,8 @@ If a multicomponent feed has one unstable direction and the phase search leaves 
 
 The PT feed stability retry permits 512 iterations. An empty or ambiguous retry cannot certify a split. Endpoint checks retain the default limit.
 
+The PH temperature search switches to bisection below a width of 10⁻⁹ K. On a steep branch it can still resolve the requested enthalpy within that interval. It requires an actual molar enthalpy residual below 10⁻⁶ J/mol and rejects an unresolved jump when no representable temperature remains inside the bracket. The search retains its 200-iteration limit.
+
 If the homogeneous PH stability analysis reaches both its initial limit and the 256-iteration retry limit, the solver probes two separate intervals where the temperature range permits. Each starts 5 K from the failed temperature and extends 2.5 K toward the target enthalpy. Exactly one interval must return a solution. Every trial in that interval must resolve two stable phases, and the enthalpy must stay within the current bounds.
 
 Results are JSON in SI units. Parterre pins the release assets by SHA-256 and supplies its own parameter subset.
