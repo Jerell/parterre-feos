@@ -300,6 +300,19 @@ impl Model {
                 };
                 return Ok((method, states));
             }
+            if z.len() == 2
+                && !fugacities_match(z, vle.vapor(), vle.liquid())
+                && let Ok(pair) = feed.tp_flash_(vle, options().tol(1e-12), None)
+                && lower_gibbs(
+                    &feed,
+                    pair.vapor(),
+                    pair.liquid(),
+                    pair.vapor_phase_fraction(),
+                )
+                && let Ok(Some(states)) = verified_pair(z, &pair)
+            {
+                return Ok(("two-phase", states));
+            }
             return Ok(("two-phase", two));
         }
         Err("Two-phase flash collapsed to a trivial solution.".into())
@@ -1222,15 +1235,18 @@ mod phase_split_tests {
         let z = [0.0005, 0.9995];
         let p = 6830200.;
         for (t, x, y) in [
-            (373.8413, 0.00046920692, 0.00053044989),
-            (373.842, 0.00046640353, 0.00052714823),
+            (373.8413, 0.00046920691963, 0.00053044988927),
+            (373.842, 0.00046640353344, 0.00052714822555),
         ] {
-            for sample in [0.00051, 0.000525] {
+            for sample in [0.000471, 0.000474, 0.00051, 0.000525] {
                 let feed = [sample, 1. - sample];
                 assert!(!model.stability(t, p, &feed).unwrap().stable);
                 let pair = model.tp_flash(t, p, &feed).unwrap();
                 assert_eq!(pair.phases.len(), 2);
                 assert!(!pair.unresolved_instability);
+                let vapour = pair.phases.iter().find(|s| s.kind == "vapour").unwrap();
+                let expected = (sample - x) / (y - x);
+                assert!((vapour.fraction - expected).abs() < 1e-6);
             }
             assert!(!model.stability(t, p, &z).unwrap().stable);
             let flash = model.tp_flash(t, p, &z).unwrap();
