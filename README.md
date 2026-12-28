@@ -8,6 +8,10 @@ The crate exposes a `Mixture` built from FeOs parameter records (JSON), with:
 - a PH flash (single-phase solve, then FeOs `ph_flash`, then a temperature bracket over complete TP flashes; a target inside a jump in h(T) is rejected),
 - stability analysis.
 
+If a multicomponent feed has one unstable direction and the phase search leaves an unstable pair, a fresh substitution from the feed can refine both endpoints. The refined pair must match the original phases, lower Gibbs energy and pass balance, fugacity and stability checks.
+
+If the homogeneous PH stability analysis reaches both iteration limits, the solver checks two separate intervals. Each starts 5 K from the failed temperature and extends 2.5 K toward the target enthalpy. Exactly one interval must return a solution. Every trial in that interval must resolve two stable phases, and the enthalpy must stay within the current bounds.
+
 Results are JSON in SI units. Parterre pins the release assets by SHA-256 and supplies its own parameter subset.
 
 ## Build
