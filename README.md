@@ -10,7 +10,7 @@ The crate exposes a `Mixture` built from FeOs parameter records (JSON), with:
 
 For a binary feed, a phase that destabilizes an initial split can provide a missing liquid starting point. The solver retries pairs that bracket the feed. A replacement pair must lower the feed Gibbs energy, conserve both components, match fugacities and pass stability checks on both endpoints.
 
-When binary endpoints are close, small composition errors can shift the phase fractions appreciably. If the default split fails the component fugacity check, the solver restarts from that pair with a composition tolerance of 10⁻¹². It keeps the original split unless the refined pair passes the same checks as a replacement pair.
+When binary endpoints are close, small composition errors can shift the phase fractions appreciably. If the default split fails the component fugacity check, the solver refines the two endpoint log mole ratios with up to eight Newton steps. The largest absolute log fugacity difference must fall to 10⁻¹² or below. It keeps the original split unless the refined pair passes the same checks as a replacement pair.
 
 Near binary coalescence, an empty stability search can miss a lower tangent plane. After an empty search, check both directions from the phase composition at constant temperature and pressure. The search starts at half the minor fraction and takes 18 samples per direction, reducing the spacing by √2. A change in slope can bracket a minimum between samples. For a pair, use the line through the two Gibbs values to keep small fugacity residuals from shifting the reference.
 

@@ -302,14 +302,7 @@ impl Model {
             }
             if z.len() == 2
                 && !fugacities_match(z, vle.vapor(), vle.liquid())
-                && let Ok(pair) = feed.tp_flash_(vle, options().tol(1e-12), None)
-                && lower_gibbs(
-                    &feed,
-                    pair.vapor(),
-                    pair.liquid(),
-                    pair.vapor_phase_fraction(),
-                )
-                && let Ok(Some(states)) = verified_pair(z, &pair)
+                && let Some(states) = refine_binary_split(&feed, vle.vapor(), vle.liquid())
             {
                 return Ok(("two-phase", states));
             }
@@ -764,6 +757,61 @@ fn nearby_binary_phase<'a>(
     Ok(None)
 }
 
+fn binary_fractions(log_ratio: f64) -> Option<DVector<f64>> {
+    let ratio = (-log_ratio.abs()).exp();
+    if !(ratio > 0.) {
+        return None;
+    }
+    let mut y = DVector::from_vec(vec![1., ratio]) / (1. + ratio);
+    if log_ratio < 0. {
+        y.swap_rows(0, 1);
+    }
+    Some(y)
+}
+
+fn refine_binary_split<'a>(
+    feed: &FeosState<'a>,
+    first: &FeosState<'a>,
+    second: &FeosState<'a>,
+) -> Option<Vec<(f64, FeosState<'a>)>> {
+    let mut a = first.clone();
+    let mut b = second.clone();
+    let z = &feed.molefracs;
+    let p = feed.pressure(Contributions::Total);
+    let advance = |s: &FeosState<'a>, delta: f64| {
+        let log_ratio = s.molefracs[0].ln() - s.molefracs[1].ln() + delta;
+        State::new_npt(
+            &feed.eos,
+            feed.temperature,
+            p,
+            binary_fractions(log_ratio)?,
+            Some(DensityInitialization::InitialDensity(s.density)),
+        )
+        .ok()
+    };
+    for _ in 0..8 {
+        let diff = a.molefracs.map(f64::ln) + a.ln_phi() - b.molefracs.map(f64::ln) - b.ln_phi();
+        if !diff.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        if diff.amax() <= 1e-12 {
+            let beta = (z[0] - b.molefracs[0]) / (a.molefracs[0] - b.molefracs[0]);
+            if stable_pair(z, &a, &b, beta).ok()? && lower_gibbs(feed, &a, &b, beta) {
+                return Some(vec![(beta, a), (1. - beta, b)]);
+            }
+            return None;
+        }
+        // Gibbs-Duhem gives d ln(x φ) / d ln(x₁/x₂) = Γ (x₂, −x₁).
+        let derivative =
+            |s: &FeosState| Vector2::new(s.molefracs[1], -s.molefracs[0]) * binary_factor(s);
+        let jacobian = Matrix2::from_columns(&[derivative(&a), -derivative(&b)]);
+        let step = jacobian.lu().solve(&Vector2::new(-diff[0], -diff[1]))?;
+        a = advance(&a, step[0])?;
+        b = advance(&b, step[1])?;
+    }
+    None
+}
+
 fn stationary_binary_phase<'a>(
     reference: &FeosState<'a>,
     mu: &DVector<f64>,
@@ -772,14 +820,7 @@ fn stationary_binary_phase<'a>(
 ) -> Option<FeosState<'a>> {
     let p = reference.pressure(Contributions::Total);
     for _ in 0..24 {
-        let ratio = (-log_ratio.abs()).exp();
-        if !(ratio > 0.) {
-            return None;
-        }
-        let mut y = DVector::from_vec(vec![1., ratio]) / (1. + ratio);
-        if log_ratio < 0. {
-            y.swap_rows(0, 1);
-        }
+        let y = binary_fractions(log_ratio)?;
         let s = State::new_npt(&reference.eos, reference.temperature, p, &y, Some(init)).ok()?;
         let diff = y.map(f64::ln) + s.ln_phi() - mu;
         let slope = diff[0] - diff[1];
