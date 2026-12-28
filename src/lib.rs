@@ -611,12 +611,7 @@ impl Model {
             if local_pair && !(f_lo..=f_hi).contains(&f) {
                 return Err("Enthalpy reversed within the PH interval.".into());
             }
-            if f.abs() >= 1e-6 && (hi - lo) < 1e-9 {
-                // The bracket closed on a jump in h(T), as at a pure
-                // component's saturation temperature or a heteroazeotrope.
-                // No TP state has this enthalpy; solving it needs the phase
-                // fractions as unknowns, so reject rather than return the
-                // state at the jump.
+            if f.abs() >= 1e-6 && lo.next_up() >= hi {
                 return Err(format!(
                     "Enthalpy {h} J/mol lies in a jump of h(T) at {t} K; no single temperature state has it."
                 ));
@@ -1479,6 +1474,25 @@ mod phase_split_tests {
         for (i, fraction) in z.iter().enumerate() {
             let recovered = vapour.fraction * vapour.mole_fractions[i]
                 + liquid.fraction * liquid.mole_fractions[i];
+            assert!((recovered - fraction).abs() < 1e-10);
+        }
+    }
+
+    #[test]
+    fn a_steep_three_phase_enthalpy_curve_still_has_a_ph_solution() {
+        let model = ternary_model();
+        let z = [0.6, 0.02, 0.38];
+        let (p, h) = (100_000., -15_600.);
+        let flash = model.ph_flash(p, h, &z, 300.).unwrap();
+        assert_eq!(flash.method, "tp-bracket-three-phase");
+        assert!(!flash.unresolved_instability);
+        assert!((flash.molar_enthalpy - h).abs() < 1e-6);
+        for (i, fraction) in z.iter().enumerate() {
+            let recovered: f64 = flash
+                .phases
+                .iter()
+                .map(|phase| phase.fraction * phase.mole_fractions[i])
+                .sum();
             assert!((recovered - fraction).abs() < 1e-10);
         }
     }
