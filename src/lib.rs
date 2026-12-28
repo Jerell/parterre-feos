@@ -789,17 +789,20 @@ fn refine_binary_split<'a>(
         )
         .ok()
     };
-    for _ in 0..8 {
+    for iteration in 0..=8 {
         let diff = a.molefracs.map(f64::ln) + a.ln_phi() - b.molefracs.map(f64::ln) - b.ln_phi();
         if !diff.iter().all(|v| v.is_finite()) {
             return None;
         }
-        if diff.amax() <= 1e-12 {
+        if diff.amax() <= 1e-11 {
             let beta = (z[0] - b.molefracs[0]) / (a.molefracs[0] - b.molefracs[0]);
             if stable_pair(z, &a, &b, beta).ok()? && lower_gibbs(feed, &a, &b, beta) {
                 return Some(vec![(beta, a), (1. - beta, b)]);
             }
             return None;
+        }
+        if iteration == 8 {
+            break;
         }
         // Gibbs-Duhem gives d ln(x φ) / d ln(x₁/x₂) = Γ (x₂, −x₁).
         let derivative =
@@ -1310,6 +1313,12 @@ mod phase_split_tests {
                 .map(|s| s.mole_fractions[0] * s.fraction)
                 .sum::<f64>();
             assert!((recovered - z[0]).abs() < 1e-10);
+        }
+        for x in [0.0002193999, 0.0002194, 0.0002194001] {
+            let flash = model.tp_flash(373.905, p, &[x, 1. - x]).unwrap();
+            let vapour = flash.phases.iter().find(|s| s.kind == "vapour").unwrap();
+            let beta = (x - 0.0002113766455) / (0.0002329563741 - 0.0002113766455);
+            assert!((vapour.fraction - beta).abs() < 1e-6);
         }
         assert!(model.stability(373.85, p, &z).unwrap().stable);
         assert_eq!(model.tp_flash(373.85, p, &z).unwrap().phases.len(), 1);
