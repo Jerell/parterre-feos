@@ -22,6 +22,8 @@ type FeosState<'a> = State<&'a Eos>;
 const TRIVIAL_COMPOSITION: f64 = 1e-6;
 const DENSE_GAS_RATIO: f64 = 0.5;
 const PH_STEP: f64 = 5.0;
+const FEED_RETRY_LIMIT: usize = 512;
+const PH_HINT_RETRY_LIMIT: usize = 256;
 
 #[derive(Deserialize)]
 struct MixtureInput {
@@ -194,7 +196,7 @@ impl Model {
         let z = self.feed(z)?;
         let feed = self.state(t, p, &z, None)?;
         let candidates = feed.stability_analysis(options()).or_else(|e| {
-            retry_witness(&feed, &e)
+            retry_witness(&feed, &e, FEED_RETRY_LIMIT)
                 .ok()
                 .flatten()
                 .map(|c| vec![c])
@@ -227,7 +229,7 @@ impl Model {
         let candidates = match feed.stability_analysis(options()) {
             Ok(candidates) => candidates,
             Err(e) => {
-                if let Ok(Some(candidate)) = retry_witness(&feed, &e)
+                if let Ok(Some(candidate)) = retry_witness(&feed, &e, FEED_RETRY_LIMIT)
                     && let Some(pair) = multicomponent_substitution(&feed, &candidate)
                     && let Ok(Some(states)) = verified_pair(z, &pair)
                 {
@@ -343,8 +345,14 @@ impl Model {
                 return Ok(Some(states));
             }
             if z.len() > 2
-                && let [candidate] = candidates
-                && let Some(pair) = multicomponent_substitution(feed, candidate)
+                && candidates.len() == 1
+                && let Ok(pair) = feed.tp_flash(None, options().tol(1e-11), None)
+                && lower_gibbs(
+                    feed,
+                    pair.vapor(),
+                    pair.liquid(),
+                    pair.vapor_phase_fraction(),
+                )
                 && (0..2).any(|i| {
                     !distinct(pair.vapor(), present[i]) && !distinct(pair.liquid(), present[1 - i])
                 })
@@ -442,7 +450,7 @@ impl Model {
             match state.is_stable(options()) {
                 Ok(true) => return self.output(t_hint, p, "single-phase-ph", &[(1.0, state)]),
                 Ok(false) => (),
-                Err(e) => match retry_witness(&state, &e) {
+                Err(e) => match retry_witness(&state, &e, PH_HINT_RETRY_LIMIT) {
                     Ok(Some(_)) => return self.ph_bracket(p, h, &z, t_hint, false),
                     Err(FeosError::NotConverged(step)) if step == "stability analysis" => {
                         // Keep each search on one side of the failed temperature.
@@ -493,10 +501,15 @@ impl Model {
     ) -> Result<FlashOutput, String> {
         let residual = |t: f64| -> Result<f64, String> {
             let (_, states) = self.tp_states(t, p, z)?;
-            if local_pair
-                && !matches!(states.as_slice(), [(beta, a), (_, b)] if stable_pair(z, a, b, *beta)?)
-            {
-                return Err("Could not verify both phases of the PH trial.".into());
+            if local_pair {
+                let [(beta, a), (_, b)] = states.as_slice() else {
+                    return Err("PH trial did not produce two phases.".into());
+                };
+                if !stable_pair(z, a, b, *beta)?
+                    || !lower_gibbs(&self.state(t, p, z, None)?, a, b, *beta)
+                {
+                    return Err("Could not verify both phases of the PH trial.".into());
+                }
             }
             let enthalpy: f64 = states
                 .iter()
@@ -599,6 +612,7 @@ impl Model {
 fn retry_witness<'a>(
     feed: &FeosState<'a>,
     failure: &FeosError,
+    limit: usize,
 ) -> Result<Option<FeosState<'a>>, FeosError> {
     if !matches!(failure, FeosError::NotConverged(step) if step == "stability analysis")
         || feed.molefracs.len() < 3
@@ -607,7 +621,7 @@ fn retry_witness<'a>(
         return Ok(None);
     }
     // More iterations can expose a split, but an empty retry cannot certify stability.
-    let candidates = feed.stability_analysis(options().max_iter(256))?;
+    let candidates = feed.stability_analysis(options().max_iter(limit))?;
     let Ok([candidate]) = <[_; 1]>::try_from(candidates) else {
         return Ok(None);
     };
@@ -732,6 +746,16 @@ fn binary_substitution<'a>(
     None
 }
 
+fn lower_gibbs(feed: &FeosState, a: &FeosState, b: &FeosState, beta: f64) -> bool {
+    let gibbs = |state: &FeosState| {
+        state
+            .molar_gibbs_energy(Contributions::Total)
+            .convert_to(JOULE / MOL)
+    };
+    let change = beta * gibbs(a) + (1. - beta) * gibbs(b) - gibbs(feed);
+    change.is_finite() && change < 0.
+}
+
 // FeOs can extrapolate K out of the two-phase interval. Use only
 // bracketed, unaccelerated steps when there is a single unstable direction.
 fn multicomponent_substitution<'a>(
@@ -766,13 +790,7 @@ fn multicomponent_substitution<'a>(
         a = update(y, &a)?;
         b = update(x, &b)?;
         if fugacities_match(z, &a, &b) {
-            let gibbs = |state: &FeosState| {
-                state
-                    .molar_gibbs_energy(Contributions::Total)
-                    .convert_to(JOULE / MOL)
-            };
-            let change = beta * gibbs(&a) + (1. - beta) * gibbs(&b) - gibbs(feed);
-            if change.is_finite() && change < 0. {
+            if lower_gibbs(feed, &a, &b, beta) {
                 return Some(PhaseEquilibrium::with_vapor_phase_fraction(
                     a, b, beta, None,
                 ));
@@ -1130,9 +1148,33 @@ mod phase_split_tests {
         let model = ternary_model();
         let (t, p) = (390., 80_000_000.);
         let z = [0.25, 0.70, 0.05];
-        let midpoint = model
-            .feed(&[0.190586656, 0.763732504, 0.045680840])
-            .unwrap();
+        let flash = compare_tie_line(&model, t, p, z, [0.190586656, 0.763732504, 0.045680840]);
+        let inverse = model.ph_flash(p, flash.molar_enthalpy, &z, t + 1.).unwrap();
+        assert!(!inverse.unresolved_instability);
+        assert_eq!(inverse.phases.len(), 2);
+        assert!((inverse.molar_enthalpy - flash.molar_enthalpy).abs() < 1e-6);
+        assert!((inverse.temperature - t).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_delayed_minimum_recovers_both_endpoints_and_the_feed_balance() {
+        compare_tie_line(
+            &ternary_model(),
+            400.,
+            30_000_000.,
+            [0.55, 0.2, 0.25],
+            [0.353100736, 0.171410672, 0.475488591],
+        );
+    }
+
+    fn compare_tie_line(
+        model: &Model,
+        t: f64,
+        p: f64,
+        z: [f64; 3],
+        midpoint: [f64; 3],
+    ) -> FlashOutput {
+        let midpoint = model.feed(&midpoint).unwrap();
         let reference = model
             .state(t, p, &midpoint, None)
             .unwrap()
@@ -1161,11 +1203,7 @@ mod phase_split_tests {
                 .sum();
             assert!((recovered - amount).abs() < 1e-10);
         }
-        let inverse = model.ph_flash(p, flash.molar_enthalpy, &z, t + 1.).unwrap();
-        assert!(!inverse.unresolved_instability);
-        assert_eq!(inverse.phases.len(), 2);
-        assert!((inverse.molar_enthalpy - flash.molar_enthalpy).abs() < 1e-6);
-        assert!((inverse.temperature - t).abs() < 1e-6);
+        flash
     }
 
     #[test]
