@@ -221,6 +221,13 @@ impl Model {
     pub fn tp_flash(&self, t: f64, p: f64, z: &[f64]) -> Result<FlashOutput, String> {
         let z = self.feed(z)?;
         let (method, states) = self.tp_states(t, p, &z)?;
+        if z.len() == 2 {
+            match &states[..] {
+                [(_, a), (_, b)] => check_binary_amounts(a, b)?,
+                [_, _, _, ..] => return Err(AMBIGUOUS_AMOUNTS.into()),
+                _ => (),
+            }
+        }
         self.output(t, p, method, &states)
     }
 
@@ -674,6 +681,12 @@ fn binary_plane(phase: &FeosState, present: &[&FeosState]) -> DVector<f64> {
     log(phase)
 }
 
+fn binary_factor(feed: &FeosState) -> f64 {
+    let x = &feed.molefracs;
+    let m = feed.n_dln_phi_dnj();
+    1.0 + x[0] * x[1] * (m[(0, 0)] + m[(1, 1)] - m[(0, 1)] - m[(1, 0)])
+}
+
 fn nearby_binary_phase<'a>(
     feed: &FeosState<'a>,
     present: &[&FeosState],
@@ -682,14 +695,9 @@ fn nearby_binary_phase<'a>(
     if x.len() != 2 || x.min() <= 0.0 {
         return Ok(None);
     }
-    // The thermodynamic factor is the Gibbs curvature relative to ideal mixing.
-    let m = feed.n_dln_phi_dnj();
-    let factor = 1.0 + x[0] * x[1] * (m[(0, 0)] + m[(1, 1)] - m[(0, 1)] - m[(1, 0)]);
+    let factor = binary_factor(feed);
     if !factor.is_finite() {
         return Err("Binary Gibbs curvature is undefined.".into());
-    }
-    if factor >= 0.5 {
-        return Ok(None);
     }
     let p = feed.pressure(Contributions::Total);
     let mu = binary_plane(feed, present);
@@ -740,6 +748,79 @@ fn nearby_binary_phase<'a>(
         return Err("Binary phase has nonpositive Gibbs curvature.".into());
     }
     Ok(None)
+}
+
+fn stationary_binary_phase<'a>(
+    reference: &FeosState<'a>,
+    mu: &DVector<f64>,
+    mut x: f64,
+    mut init: DensityInitialization,
+) -> Option<FeosState<'a>> {
+    let p = reference.pressure(Contributions::Total);
+    for _ in 0..24 {
+        if !(x > 0. && x < 1.) {
+            return None;
+        }
+        let y = DVector::from_vec(vec![x, 1. - x]);
+        let s = State::new_npt(&reference.eos, reference.temperature, p, &y, Some(init)).ok()?;
+        let diff = y.map(f64::ln) + s.ln_phi() - mu;
+        let slope = diff[0] - diff[1];
+        let factor = binary_factor(&s);
+        if !factor.is_finite() || factor <= 0. {
+            return None;
+        }
+        if slope.abs() < 1e-10 {
+            return (y.dot(&diff) <= 1e-9 && s.dp_dv(Contributions::Total).into_reduced() < 0.)
+                .then_some(s);
+        }
+        init = DensityInitialization::InitialDensity(s.density);
+        x = 1. / (1. + (((1. - x) / x).ln() + slope / factor).exp());
+    }
+    None
+}
+
+const AMBIGUOUS_AMOUNTS: &str =
+    "Binary phase amounts could not be determined uniquely at this temperature and pressure.";
+
+fn check_binary_amounts(a: &FeosState, b: &FeosState) -> Result<(), String> {
+    if a.molefracs.min() <= 0. || b.molefracs.min() <= 0. {
+        return Ok(());
+    }
+    let mu = binary_plane(a, &[a, b]);
+    let ideal = 1. / (1. + (mu[1] - mu[0]).exp());
+    let refine = |s: &FeosState| {
+        stationary_binary_phase(
+            a,
+            &mu,
+            s.molefracs[0],
+            DensityInitialization::InitialDensity(s.density),
+        )
+    };
+    let (Some(left), Some(right)) = (refine(a), refine(b)) else {
+        return Err("Could not refine the binary equilibrium endpoints.".into());
+    };
+    let x = left.molefracs[0];
+    let y = right.molefracs[0];
+    let close = |z: f64| z.min(1. - z) / 2.;
+    use DensityInitialization::{Liquid, Vapor};
+    for (start, init) in [
+        (0.0001, Liquid),
+        (0.9999, Liquid),
+        (ideal, Vapor),
+        (0.5, Liquid),
+        (x - close(x), Liquid),
+        (x + close(x), Liquid),
+        (y - close(y), Liquid),
+        (y + close(y), Liquid),
+    ] {
+        if let Some(other) = stationary_binary_phase(a, &mu, start, init)
+            && distinct(&other, &left)
+            && distinct(&other, &right)
+        {
+            return Err(AMBIGUOUS_AMOUNTS.into());
+        }
+    }
+    Ok(())
 }
 
 fn new_phases<'a>(
@@ -800,7 +881,7 @@ fn retry_binary_split<'a>(
             }
             let seed =
                 PhaseEquilibrium::with_vapor_phase_fraction(a.clone(), b.clone(), beta, None);
-            let pair = match feed.tp_flash_(seed, options().tol(1e-11), None) {
+            let pair = match feed.tp_flash_(seed, options().tol(1e-12), None) {
                 Ok(pair) => pair,
                 Err(FeosError::IterationFailed(step)) if step == "rachford_rice" => {
                     let Some(pair) = binary_substitution(feed, a, b) else {
@@ -822,7 +903,7 @@ fn retry_binary_split<'a>(
                         .iter()
                         .any(|(_, phase)| previous.iter().all(|(_, other)| distinct(phase, other)))
                     {
-                        return Err("Binary flash has more than one verified split at this temperature and pressure.".into());
+                        return Err(AMBIGUOUS_AMOUNTS.into());
                     }
                 } else {
                     solution = Some(states);
@@ -1130,6 +1211,13 @@ mod phase_split_tests {
             (373.8413, 0.00046920692, 0.00053044989),
             (373.842, 0.00046640353, 0.00052714823),
         ] {
+            for sample in [0.00051, 0.000525] {
+                let feed = [sample, 1. - sample];
+                assert!(!model.stability(t, p, &feed).unwrap().stable);
+                let pair = model.tp_flash(t, p, &feed).unwrap();
+                assert_eq!(pair.phases.len(), 2);
+                assert!(!pair.unresolved_instability);
+            }
             assert!(!model.stability(t, p, &z).unwrap().stable);
             let flash = model.tp_flash(t, p, &z).unwrap();
             assert_eq!(flash.phases.len(), 2);
@@ -1214,11 +1302,16 @@ mod phase_split_tests {
             "binary":[{"id1":{"cas":"A"},"id2":{"cas":"C"},"k_ij":0.1}],
             "ideal_gas":[{"DIPPR107":[50000,0,100,0,100]},{"DIPPR107":[40000,0,100,0,100]}]
         }"#).unwrap();
+        for x in [0.2, 0.5, 0.8] {
+            assert!(
+                matches!(model.tp_flash(300., 4753.236208, &[x,1.-x]),Err(e) if e.contains("Binary phase amounts"))
+            );
+        }
         let low = model.tp_flash(300., 4753., &[0.65, 0.35]).unwrap();
         assert_eq!(low.phases[0].kind, "vapour");
         assert_eq!(low.phases[1].kind, "liquid");
         assert!(
-            matches!(model.tp_flash(300., 4753.236208, &[0.65, 0.35]),Err(e) if e.contains("more than one verified split"))
+            matches!(model.tp_flash(300., 4753.236208, &[0.65, 0.35]),Err(e) if e.contains("Binary phase amounts"))
         );
         liquid_endpoints(&model, 4754., 0.65);
         liquid_endpoints(&model, 6250., 0.65);
