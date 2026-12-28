@@ -192,7 +192,11 @@ impl Model {
     pub fn stability(&self, t: f64, p: f64, z: &[f64]) -> Result<StabilityOutput, String> {
         let z = self.feed(z)?;
         let feed = self.state(t, p, &z, None)?;
-        let candidates = feed.stability_analysis(options()).map_err(err)?;
+        let candidates = feed.stability_analysis(options()).or_else(|e| {
+            retry_witness(&feed, &e)
+                .map(|c| vec![c])
+                .ok_or_else(|| err(e))
+        })?;
         Ok(StabilityOutput {
             stable: candidates.is_empty(),
             feed_kind: self.phase(&feed, 1.0)?.kind,
@@ -217,7 +221,18 @@ impl Model {
         z: &DVector<f64>,
     ) -> Result<(&'static str, Vec<(f64, FeosState<'a>)>), String> {
         let feed = self.state(t, p, z, None)?;
-        let candidates = feed.stability_analysis(options()).map_err(err)?;
+        let candidates = match feed.stability_analysis(options()) {
+            Ok(candidates) => candidates,
+            Err(e) => {
+                if let Some(candidate) = retry_witness(&feed, &e)
+                    && let Some(pair) = multicomponent_substitution(&feed, &candidate)
+                    && let Ok(Some(states)) = verified_pair(z, &pair)
+                {
+                    return Ok(("two-phase", states));
+                }
+                return Err(err(e));
+            }
+        };
         if candidates.is_empty() {
             return Ok(("single-phase", vec![(1.0, feed)]));
         }
@@ -410,8 +425,13 @@ impl Model {
         let mut t_hint = t_guess;
         if let Ok(state) = single {
             t_hint = state.temperature.convert_to(KELVIN);
-            if state.is_stable(options()).map_err(err)? {
-                return self.output(t_hint, p, "single-phase-ph", &[(1.0, state)]);
+            match state.is_stable(options()) {
+                Ok(true) => return self.output(t_hint, p, "single-phase-ph", &[(1.0, state)]),
+                Ok(false) => (),
+                Err(e) if retry_witness(&state, &e).is_some() => {
+                    return self.ph_bracket(p, h, &z, t_hint);
+                }
+                Err(e) => return Err(err(e)),
             }
             let vle = PhaseEquilibrium::ph_flash(
                 &&self.eos,
@@ -524,6 +544,26 @@ impl Model {
         }
         Err("PH temperature search did not converge.".into())
     }
+}
+
+fn retry_witness<'a>(feed: &FeosState<'a>, failure: &FeosError) -> Option<FeosState<'a>> {
+    if !matches!(failure, FeosError::NotConverged(step) if step == "stability analysis")
+        || feed.molefracs.len() < 3
+        || !feed.molefracs.iter().all(|&x| x > 0.)
+    {
+        return None;
+    }
+    // More iterations can expose a split, but an empty retry cannot certify stability.
+    let mut candidates = feed.stability_analysis(options().max_iter(256)).ok()?;
+    if candidates.len() != 1 {
+        return None;
+    }
+    let candidate = candidates.pop()?;
+    let log_activity = |s: &FeosState| s.molefracs.map(f64::ln) + s.ln_phi();
+    let tpd = candidate
+        .molefracs
+        .dot(&(log_activity(&candidate) - log_activity(feed)));
+    (tpd.is_finite() && tpd < -1e-8 && distinct(feed, &candidate)).then_some(candidate)
 }
 
 fn has_new_phase(phase: &FeosState, present: &[&FeosState]) -> Result<bool, String> {
@@ -1026,6 +1066,71 @@ mod phase_split_tests {
             let total = a.fraction * a.mole_fractions[i] + b.fraction * b.mole_fractions[i];
             assert!((total - amount).abs() < 1e-10);
         }
+    }
+
+    #[test]
+    fn a_slow_trial_can_reveal_an_unstable_feed_on_a_known_tie_line() {
+        let model = ternary_model();
+        let (t, p) = (390., 80_000_000.);
+        let z = [0.25, 0.70, 0.05];
+        let midpoint = model
+            .feed(&[0.190586656, 0.763732504, 0.045680840])
+            .unwrap();
+        let reference = model
+            .state(t, p, &midpoint, None)
+            .unwrap()
+            .tp_flash(None, options().tol(1e-11), None)
+            .unwrap();
+        let stability = model.stability(t, p, &z).unwrap();
+        assert!(!stability.stable);
+        assert_eq!(stability.candidates.len(), 1);
+        let flash = model.tp_flash(t, p, &z).unwrap();
+        assert!(!flash.unresolved_instability);
+        assert_eq!(flash.phases.len(), 2);
+        for expected in [reference.vapor(), reference.liquid()] {
+            assert!(flash.phases.iter().any(|phase| {
+                expected
+                    .molefracs
+                    .iter()
+                    .zip(&phase.mole_fractions)
+                    .all(|(x, y)| (x - y).abs() < 1e-7)
+            }));
+        }
+        for (i, amount) in z.iter().enumerate() {
+            let recovered: f64 = flash
+                .phases
+                .iter()
+                .map(|phase| phase.fraction * phase.mole_fractions[i])
+                .sum();
+            assert!((recovered - amount).abs() < 1e-10);
+        }
+        let inverse = model.ph_flash(p, flash.molar_enthalpy, &z, t + 1.).unwrap();
+        assert!(!inverse.unresolved_instability);
+        assert_eq!(inverse.phases.len(), 2);
+        assert!((inverse.molar_enthalpy - flash.molar_enthalpy).abs() < 1e-6);
+        assert!((inverse.temperature - t).abs() < 1e-6);
+    }
+
+    #[test]
+    fn an_empty_or_ambiguous_retry_cannot_certify_stability() {
+        let model = ternary_model();
+        for (t, p, z) in [
+            (360., 80_000_000., [0.40, 0.55, 0.05]),
+            (300., 25_000_000., [0.65, 0.20, 0.15]),
+        ] {
+            assert!(
+                matches!(model.stability(t, p, &z), Err(e) if e.contains("stability analysis"))
+            );
+            assert!(matches!(model.tp_flash(t, p, &z), Err(e) if e.contains("stability analysis")));
+        }
+    }
+
+    #[test]
+    fn a_slow_feed_cannot_bypass_the_endpoint_checks() {
+        let model = ternary_model();
+        let (t, p, z) = (300., 45_000_000., [0.05, 0.20, 0.75]);
+        assert!(!model.stability(t, p, &z).unwrap().stable);
+        assert!(matches!(model.tp_flash(t, p, &z), Err(e) if e.contains("stability analysis")));
     }
 
     #[test]
