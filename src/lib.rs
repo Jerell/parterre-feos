@@ -195,13 +195,18 @@ impl Model {
     pub fn stability(&self, t: f64, p: f64, z: &[f64]) -> Result<StabilityOutput, String> {
         let z = self.feed(z)?;
         let feed = self.state(t, p, &z, None)?;
-        let candidates = feed.stability_analysis(options()).or_else(|e| {
+        let mut candidates = feed.stability_analysis(options()).or_else(|e| {
             retry_witness(&feed, &e, FEED_RETRY_LIMIT)
                 .ok()
                 .flatten()
                 .map(|c| vec![c])
                 .ok_or_else(|| err(e))
         })?;
+        if candidates.is_empty()
+            && let Some(trial) = nearby_binary_phase(&feed, &[])?
+        {
+            candidates.push(trial);
+        }
         Ok(StabilityOutput {
             stable: candidates.is_empty(),
             feed_kind: self.phase(&feed, 1.0)?.kind,
@@ -239,7 +244,20 @@ impl Model {
             }
         };
         if candidates.is_empty() {
+            if let Some(trial) = nearby_binary_phase(&feed, &[])? {
+                let other = 2.0 * z - &trial.molefracs;
+                let companion = self.state(t, p, &other, None)?;
+                let states = retry_binary_split(&feed, z, &[trial, companion])?
+                    .ok_or("Could not resolve an unstable binary feed.")?;
+                return Ok(("two-phase", states));
+            }
             return Ok(("single-phase", vec![(1.0, feed)]));
+        }
+        if z.len() == 2
+            && candidates.len() >= 3
+            && let Some(states) = retry_binary_split(&feed, z, &candidates)?
+        {
+            return Ok(("two-phase", states));
         }
         let vle = match feed.tp_flash(None, options(), None) {
             Ok(pair) => pair,
@@ -456,8 +474,10 @@ impl Model {
         if let Ok(state) = single {
             t_hint = state.temperature.convert_to(KELVIN);
             match state.is_stable(options()) {
-                Ok(true) => return self.output(t_hint, p, "single-phase-ph", &[(1.0, state)]),
-                Ok(false) => (),
+                Ok(true) if nearby_binary_phase(&state, &[])?.is_none() => {
+                    return self.output(t_hint, p, "single-phase-ph", &[(1.0, state)]);
+                }
+                Ok(_) => (),
                 Err(e) => match retry_witness(&state, &e, PH_HINT_RETRY_LIMIT) {
                     Ok(Some(_)) => return self.ph_bracket(p, h, &z, t_hint, false),
                     Err(FeosError::NotConverged(step)) if step == "stability analysis" => {
@@ -640,12 +660,99 @@ fn retry_witness<'a>(
     Ok((tpd.is_finite() && tpd < -1e-8 && distinct(feed, &candidate)).then_some(candidate))
 }
 
+fn binary_plane(phase: &FeosState, present: &[&FeosState]) -> DVector<f64> {
+    let log = |s: &FeosState| s.molefracs.map(f64::ln) + s.ln_phi();
+    // Small fugacity residuals can bias a shallow minimum. Use one line through both Gibbs values.
+    if let [a, b] = present {
+        let dx = b.molefracs[0] - a.molefracs[0];
+        if dx.abs() > TRIVIAL_COMPOSITION && a.molefracs.min() > 0. && b.molefracs.min() > 0. {
+            let g = a.molefracs.dot(&log(a));
+            let slope = (b.molefracs.dot(&log(b)) - g) / dx;
+            return DVector::from_vec(vec![g + a.molefracs[1] * slope, g - a.molefracs[0] * slope]);
+        }
+    }
+    log(phase)
+}
+
+fn nearby_binary_phase<'a>(
+    feed: &FeosState<'a>,
+    present: &[&FeosState],
+) -> Result<Option<FeosState<'a>>, String> {
+    let x = &feed.molefracs;
+    if x.len() != 2 || x.min() <= 0.0 {
+        return Ok(None);
+    }
+    // The thermodynamic factor is the Gibbs curvature relative to ideal mixing.
+    let m = feed.n_dln_phi_dnj();
+    let factor = 1.0 + x[0] * x[1] * (m[(0, 0)] + m[(1, 1)] - m[(0, 1)] - m[(1, 0)]);
+    if !factor.is_finite() {
+        return Err("Binary Gibbs curvature is undefined.".into());
+    }
+    if factor >= 0.5 {
+        return Ok(None);
+    }
+    let p = feed.pressure(Contributions::Total);
+    let mu = binary_plane(feed, present);
+    for sign in [-1., 1.] {
+        let sample = |step: f64| {
+            let y = DVector::from_vec(vec![x[0] + sign * step, x[1] - sign * step]);
+            let trial = State::new_npt(&feed.eos, feed.temperature, p, &y, None).map_err(err)?;
+            let diff = y.map(f64::ln) + trial.ln_phi() - &mu;
+            let tpd = y.dot(&diff);
+            let slope = sign * (diff[0] - diff[1]);
+            let pressure_error = *((trial.pressure(Contributions::Total) - p) / p).abs();
+            let uncertainty =
+                pressure_error * (1. + trial.compressibility(Contributions::Total).abs());
+            if !(tpd.is_finite() && slope.is_finite() && uncertainty.is_finite()) {
+                return Err("Binary tangent plane distance is undefined.".to_string());
+            }
+            Ok(((tpd < -1e-10 - uncertainty).then_some(trial), slope))
+        };
+        let mut step = x.min() / 2.;
+        let mut outside = None;
+        for _ in 0..18 {
+            let (trial, slope) = sample(step)?;
+            if trial.is_some() {
+                return Ok(trial);
+            }
+            if let Some(mut hi) = outside
+                && slope < 0.
+            {
+                let mut lo = step;
+                for _ in 0..16 {
+                    let mid = (lo + hi) / 2.;
+                    let (trial, slope) = sample(mid)?;
+                    if trial.is_some() {
+                        return Ok(trial);
+                    }
+                    if slope < 0. {
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                }
+            }
+            outside = (slope > 0.).then_some(step);
+            step *= std::f64::consts::FRAC_1_SQRT_2;
+        }
+    }
+    if factor <= 0. {
+        return Err("Binary phase has nonpositive Gibbs curvature.".into());
+    }
+    Ok(None)
+}
+
 fn new_phases<'a>(
     phase: &FeosState<'a>,
     present: &[&FeosState],
 ) -> Result<Vec<FeosState<'a>>, String> {
     let mut candidates = phase.stability_analysis(options()).map_err(err)?;
     candidates.retain(|candidate| present.iter().all(|p| distinct(candidate, p)));
+    if candidates.is_empty()
+        && let Some(trial) = nearby_binary_phase(phase, present)?
+    {
+        candidates.push(trial);
+    }
     Ok(candidates)
 }
 
@@ -679,6 +786,7 @@ fn retry_binary_split<'a>(
     z: &DVector<f64>,
     candidates: &[FeosState<'a>],
 ) -> Result<Option<Vec<(f64, FeosState<'a>)>>, String> {
+    let mut solution: Option<Vec<(f64, FeosState<'a>)>> = None;
     for (i, a) in candidates.iter().enumerate() {
         for b in &candidates[i + 1..] {
             let (a, b) = if a.density < b.density {
@@ -709,11 +817,20 @@ fn retry_binary_split<'a>(
                 pair.vapor_phase_fraction(),
             ) && let Some(states) = verified_pair(z, &pair)?
             {
-                return Ok(Some(states));
+                if let Some(previous) = &solution {
+                    if states
+                        .iter()
+                        .any(|(_, phase)| previous.iter().all(|(_, other)| distinct(phase, other)))
+                    {
+                        return Err("Binary flash has more than one verified split at this temperature and pressure.".into());
+                    }
+                } else {
+                    solution = Some(states);
+                }
             }
         }
     }
-    Ok(None)
+    Ok(solution)
 }
 
 // FeOs extrapolation can send K outside the two-phase region. For two
@@ -1000,6 +1117,46 @@ mod phase_split_tests {
     use super::*;
 
     #[test]
+    fn near_critical_binary_feeds_need_a_local_stability_check() {
+        let model = Model::from_json(r#"{
+            "pure":[{"identifier":{"cas":"A"},"molarweight":32,"m":1,"sigma":3.4,"epsilon_k":85},
+                    {"identifier":{"cas":"C"},"molarweight":40,"m":1.5,"sigma":3.5,"epsilon_k":240}],
+            "binary":[{"id1":{"cas":"A"},"id2":{"cas":"C"},"k_ij":0}],
+            "ideal_gas":[{"DIPPR107":[30000,0,100,0,100]},{"DIPPR107":[40000,0,100,0,100]}]
+        }"#).unwrap();
+        let z = [0.0005, 0.9995];
+        let p = 6830200.;
+        for (t, x, y) in [
+            (373.8413, 0.00046920692, 0.00053044989),
+            (373.842, 0.00046640353, 0.00052714823),
+        ] {
+            assert!(!model.stability(t, p, &z).unwrap().stable);
+            let flash = model.tp_flash(t, p, &z).unwrap();
+            assert_eq!(flash.phases.len(), 2);
+            assert!(!flash.unresolved_instability);
+            let ph = model.ph_flash(p, flash.molar_enthalpy, &z, t).unwrap();
+            assert!((ph.temperature - t).abs() < 1e-6);
+            assert_eq!(ph.phases.len(), 2);
+            assert!(!ph.unresolved_instability);
+            let mut parts = flash
+                .phases
+                .iter()
+                .map(|s| s.mole_fractions[0])
+                .collect::<Vec<_>>();
+            parts.sort_by(f64::total_cmp);
+            assert!((parts[0] - x).abs() < 1e-8 && (parts[1] - y).abs() < 1e-8);
+            let recovered = flash
+                .phases
+                .iter()
+                .map(|s| s.mole_fractions[0] * s.fraction)
+                .sum::<f64>();
+            assert!((recovered - z[0]).abs() < 1e-10);
+        }
+        assert!(model.stability(373.85, p, &z).unwrap().stable);
+        assert_eq!(model.tp_flash(373.85, p, &z).unwrap().phases.len(), 1);
+    }
+
+    #[test]
     fn a_metastable_liquid_is_not_stable_against_its_own_vapour() {
         let model = Model::from_json(r#"{
             "pure":[{"identifier":{"cas":"A"},"molarweight":40,"m":1.5,"sigma":3.5,"epsilon_k":240}],
@@ -1057,6 +1214,13 @@ mod phase_split_tests {
             "binary":[{"id1":{"cas":"A"},"id2":{"cas":"C"},"k_ij":0.1}],
             "ideal_gas":[{"DIPPR107":[50000,0,100,0,100]},{"DIPPR107":[40000,0,100,0,100]}]
         }"#).unwrap();
+        let low = model.tp_flash(300., 4753., &[0.65, 0.35]).unwrap();
+        assert_eq!(low.phases[0].kind, "vapour");
+        assert_eq!(low.phases[1].kind, "liquid");
+        assert!(
+            matches!(model.tp_flash(300., 4753.236208, &[0.65, 0.35]),Err(e) if e.contains("more than one verified split"))
+        );
+        liquid_endpoints(&model, 4754., 0.65);
         liquid_endpoints(&model, 6250., 0.65);
         for (p, x) in [(5641., 0.35), (5000., 0.5)] {
             let left = liquid_endpoints(&model, p, x);
